@@ -1,6 +1,6 @@
-"""Точка входа: python main.py"""
+"""Точка входа: python main.py [--demo | --two-windows | --peer ...]"""
 
-from elgamal.gui import main
+from elgamal.app.launcher import main
 
 if __name__ == "__main__":
     main()

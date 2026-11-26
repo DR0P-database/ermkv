@@ -7,7 +7,8 @@
 Криптографии здесь нет — только доставка строк.
 
 Формат: одно сообщение = одна строка "ТИП текст\n".
-Переводы строк внутри текста заменяются на символ '|'.
+Переводы строк внутри текста записываются как \\n (а сама \\ — как \\\\),
+чтобы сообщение не разорвалось на несколько строк.
 """
 
 import socket
@@ -45,16 +46,17 @@ class Connection:
     def send(self, kind, text):
         if self.sock is None:
             raise ConnectionError("нет соединения с собеседником")
-        line = kind + " " + text.replace("\n", "|") + "\n"
+        line = kind + " " + escape(text) + "\n"
         self.sock.sendall(line.encode("utf-8"))
 
     def close(self):
-        if self.sock is not None:
+        sock = self.sock          # поток чтения может обнулить self.sock в любой момент
+        if sock is not None:
             try:
-                self.sock.shutdown(socket.SHUT_RDWR)   # собеседник сразу узнает о разрыве
+                sock.shutdown(socket.SHUT_RDWR)   # собеседник сразу узнает о разрыве
             except OSError:
                 pass
-            self.sock.close()
+            sock.close()
 
     def _start(self, sock, status):
         self.sock = sock
@@ -66,11 +68,29 @@ class Connection:
         try:
             for line in self.sock.makefile("r", encoding="utf-8"):
                 kind, _, text = line.rstrip("\n").partition(" ")
-                self.on_message(kind, text.replace("|", "\n"))
+                self.on_message(kind, unescape(text))
         except OSError:
             pass
         self.sock = None
         self.on_status("соединение закрыто")
+
+
+def escape(text):
+    """Текст → одна строка: \\ → \\\\, перевод строки → \\n, возврат каретки → \\r."""
+    return text.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+
+
+def unescape(line):
+    """Обратное к escape(): идём по символам и раскрываем пары «\\ + буква»."""
+    result, i = [], 0
+    while i < len(line):
+        if line[i] == "\\" and i + 1 < len(line):
+            result.append({"n": "\n", "r": "\r"}.get(line[i + 1], line[i + 1]))
+            i += 2
+        else:
+            result.append(line[i])
+            i += 1
+    return "".join(result)
 
 
 def my_ip():

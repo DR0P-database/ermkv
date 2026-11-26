@@ -102,6 +102,15 @@ class PrimalityTests(unittest.TestCase):
             self.assertEqual(pow(3, p - 1, p), 1)
             self.assertGreaterEqual(stats["кандидатов"], 1)
 
+    def test_check_prime_log(self):
+        log = []
+        results = primes.check_prime(primes.CARMICHAEL, 5, log)
+        self.assertTrue(results["Тест Ферма"][0])              # Ферма обманут
+        self.assertFalse(results["Тест Миллера — Рабина"][0])  # Миллер — Рабин — нет
+        self.assertIsNone(results["Пробное деление"][0])
+        self.assertEqual(primes.check_prime(91, 5)["Пробное деление"], (False, 7))
+        self.assertTrue(any("раунд 1" in line for line in log))
+
     def test_safe_prime_and_generator(self):
         p, q, _ = primes.generate_safe_prime(128)
         self.assertEqual(p, 2 * q + 1)
@@ -125,10 +134,15 @@ class ElGamalTests(unittest.TestCase):
     def test_keys(self):
         a = self.alice
         self.assertEqual(a.p.bit_length(), 256)
+        self.assertEqual(a.p, 2 * a.q + 1)
         self.assertEqual(a.y_sign, pow(a.g, a.x_sign, a.p))
         self.assertEqual(a.y_enc, pow(a.g, a.x_enc, a.p))
+        text = elgamal.public_keys_to_text(a)
+        self.assertNotIn(str(a.x_sign), text)               # секретные ключи не уходят по сети
+        self.assertNotIn(str(a.x_enc), text)
         pub = self.public(a)
         self.assertIsNone(pub.x_sign)
+        self.assertIsNone(pub.x_enc)
         self.assertEqual((pub.p, pub.g, pub.y_sign, pub.y_enc), (a.p, a.g, a.y_sign, a.y_enc))
 
     def test_bad_public_keys_rejected(self):
@@ -147,14 +161,23 @@ class ElGamalTests(unittest.TestCase):
         blocks = elgamal.encrypt(text, self.public(self.bob))
         self.assertEqual(elgamal.decrypt(blocks, self.bob), text)
         self.assertNotEqual(elgamal.decrypt(blocks, self.eve), text)    # чужой ключ не подходит
+        self.assertEqual(elgamal.blocks_from_text(elgamal.blocks_to_text(blocks)), blocks)
 
-    def test_same_text_gives_different_ciphertext(self):
+    def test_same_text_gives_different_encryption(self):
         bob = self.public(self.bob)
         self.assertNotEqual(elgamal.encrypt("Да", bob), elgamal.encrypt("Да", bob))
 
+    def test_hash_is_256_bit_sha256(self):
+        text = "Перевести 100 рублей"
+        H = elgamal.hash_message(text)
+        self.assertEqual(elgamal.hash_hex(H), hashlib.sha256(text.encode("utf-8")).hexdigest())
+        self.assertEqual(len(elgamal.hash_hex(H)) * 4, 256)
+        self.assertEqual(len(elgamal.hash_hex(elgamal.hash_message("x"))), 64)
+
     def test_sign_verify(self):
         text = "Перевести 100 рублей"
-        sig = elgamal.sign(text, self.alice)
+        H, sig = elgamal.sign(text, self.alice)
+        self.assertEqual(H, elgamal.hash_message(text))     # подпись ставится на хеш
         alice_pub = self.public(self.alice)
         self.assertTrue(elgamal.verify(text, sig, alice_pub))
         self.assertFalse(elgamal.verify("Перевести 900 рублей", sig, alice_pub))   # текст изменён
@@ -163,27 +186,78 @@ class ElGamalTests(unittest.TestCase):
         self.assertFalse(elgamal.verify(text, (r, s + 1), alice_pub))              # подпись изменена
         self.assertFalse(elgamal.verify(text, (0, s), alice_pub))
 
-    def test_full_protocol_and_tampering(self):
-        text = "Встречаемся в 10:00"
-        packet = elgamal.packet_to_text(elgamal.encrypt(text, self.public(self.bob)),
-                                        elgamal.sign(text, self.alice))
-        # Боб получает пакет
-        blocks, sig = elgamal.packet_from_text(packet)
-        received = elgamal.decrypt(blocks, self.bob)
-        self.assertEqual(received, text)
-        self.assertTrue(elgamal.verify(received, sig, self.public(self.alice)))
-        # Злоумышленник меняет одну цифру в шифртексте
-        lines = packet.splitlines()
-        a, b = lines[1].split()
-        lines[1] = a + " " + str(int(b) + 1)
-        blocks, sig = elgamal.packet_from_text("\n".join(lines))
-        received = elgamal.decrypt(blocks, self.bob)
-        self.assertNotEqual(received, text)
-        self.assertFalse(elgamal.verify(received, sig, self.public(self.alice)))
-
-    def test_broken_packet(self):
+    def test_packet_roundtrip_and_broken_packet(self):
+        blocks = elgamal.encrypt("строка 1\nстрока 2", self.public(self.bob))
+        H, sig = elgamal.sign("строка 1\nстрока 2", self.alice)
+        packet = elgamal.packet_to_text(elgamal.blocks_to_text(blocks), elgamal.hash_hex(H), sig)
+        encrypted, hash_text, sig2 = elgamal.packet_from_text(packet)
+        self.assertEqual((elgamal.blocks_from_text(encrypted), hash_text, sig2),
+                         (blocks, elgamal.hash_hex(H), sig))
         with self.assertRaises(ValueError):
             elgamal.packet_from_text("какой-то мусор")
+        with self.assertRaises(ValueError):
+            elgamal.blocks_from_text("1 2 3")
+
+    # --- полный протокол: Алиса подписывает и шифрует, Боб расшифровывает и проверяет ---
+
+    def alice_sends(self, signed_text, sent_text=None, sign_keys=None):
+        H, sig = elgamal.sign(signed_text, sign_keys or self.alice)
+        blocks = elgamal.encrypt(sent_text or signed_text, self.public(self.bob))
+        return elgamal.packet_to_text(elgamal.blocks_to_text(blocks), elgamal.hash_hex(H), sig)
+
+    def bob_receives(self, packet):
+        """То же, что делает окно получателя: (текст, хеш совпал, подпись верна)."""
+        encrypted, hash_text, sig = elgamal.packet_from_text(packet)
+        text = elgamal.decrypt(elgamal.blocks_from_text(encrypted), self.bob)
+        hash_ok = elgamal.hash_hex(elgamal.hash_message(text)) == hash_text
+        return text, hash_ok, elgamal.verify(text, sig, self.public(self.alice))
+
+    def test_honest_protocol(self):
+        self.assertEqual(self.bob_receives(self.alice_sends("Встречаемся в 10:00")),
+                         ("Встречаемся в 10:00", True, True))
+
+    def test_eve_cannot_read(self):
+        packet = self.alice_sends("Встречаемся в 10:00")
+        encrypted = elgamal.packet_from_text(packet)[0]
+        self.assertNotIn("10:00", packet)
+        self.assertNotEqual(elgamal.decrypt(elgamal.blocks_from_text(encrypted), self.eve), "Встречаемся в 10:00")
+
+    def test_attack_sender_foreign_key(self):
+        a = self.alice
+        fake = elgamal.Keys(a.p, a.q, a.g, None, None, x_sign=primes.random_range(2, a.p - 2))
+        _, hash_ok, sign_ok = self.bob_receives(self.alice_sends("Встречаемся в 10:00", sign_keys=fake))
+        self.assertEqual((hash_ok, sign_ok), (True, False))
+
+    def test_attack_sender_signs_other_text(self):
+        text, hash_ok, sign_ok = self.bob_receives(
+            self.alice_sends("Перевести 100 рублей", sent_text="Перевести 900 рублей"))
+        self.assertEqual((text, hash_ok, sign_ok), ("Перевести 900 рублей", False, False))
+
+    def test_attack_middle_substitutes_text(self):
+        _, _, sig = elgamal.packet_from_text(self.alice_sends("Перевести 100 рублей"))
+        # Ева шифрует свой текст открытым ключом Боба и пересчитывает хеш, подпись оставляет
+        new = "Перевести 900 рублей на счёт 6666"
+        blocks = elgamal.encrypt(new, self.public(self.bob))
+        packet = elgamal.packet_to_text(elgamal.blocks_to_text(blocks),
+                                        elgamal.hash_hex(elgamal.hash_message(new)), sig)
+        self.assertEqual(self.bob_receives(packet), (new, True, False))
+
+    def test_attack_middle_damages_encrypted_text(self):
+        encrypted, hash_text, sig = elgamal.packet_from_text(self.alice_sends("Встречаемся в 10:00"))
+        a, b = encrypted.splitlines()[0].split()
+        damaged = elgamal.packet_to_text(f"{a} {int(b) + 1}", hash_text, sig)
+        text, hash_ok, sign_ok = self.bob_receives(damaged)
+        self.assertNotEqual(text, "Встречаемся в 10:00")
+        self.assertEqual((hash_ok, sign_ok), (False, False))
+
+    def test_trace_shows_primality_and_carmichael(self):
+        log = []
+        keys = elgamal.generate_keys(128, log)
+        trace = "\n".join(log)
+        for words in ["Проверка q", "Проверка p", "Тест Ферма", "Тест Соловея — Штрассена",
+                      "Тест Миллера — Рабина", "Кармайкла", str(keys.p), str(keys.y_sign), str(keys.y_enc)]:
+            self.assertIn(words, trace)
+        self.assertIn("СОСТАВНОЕ", trace)     # Миллер — Рабин поймал число Кармайкла
 
 
 class NetworkTests(unittest.TestCase):
@@ -198,8 +272,8 @@ class NetworkTests(unittest.TestCase):
 
         b.send("KEYS", "p = 23\ng = 5")
         self.assertEqual(inbox_a.get(timeout=5), ("KEYS", "p = 23\ng = 5"))
-        a.send("MSG", "строка 1\nстрока 2")
-        self.assertEqual(inbox_b.get(timeout=5), ("MSG", "строка 1\nстрока 2"))
+        a.send("MSG", "строка 1\nстрока 2 | \\n не перевод строки\r")
+        self.assertEqual(inbox_b.get(timeout=5), ("MSG", "строка 1\nстрока 2 | \\n не перевод строки\r"))
         a.close()
         b.close()
 

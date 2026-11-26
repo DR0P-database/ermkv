@@ -4,6 +4,7 @@
 Запуск:
   python main.py           окно выбора режима
   python main.py --two     сразу два окна (Алиса и Боб) на этом компьютере
+  python main.py --eve     три окна: Алиса — Ева — Боб (атака посередине)
   python main.py --one Имя одно окно — собеседник на другом компьютере
 """
 
@@ -13,24 +14,41 @@ import tkinter as tk
 from tkinter import ttk
 
 import primes
-from gui import PeerWindow
+from gui import EveWindow, PeerWindow
 
 
 def open_two_windows(root):
     """Два окна в одной программе; соединяются сами через 127.0.0.1."""
     alice = PeerWindow(root, "Алиса")
     bob = PeerWindow(root, "Боб")
-    width = min(900, root.winfo_screenwidth() // 2)
-    height = min(640, root.winfo_screenheight() - 80)
+    width = min(960, root.winfo_screenwidth() // 2)
+    height = min(820, root.winfo_screenheight() - 80)
     alice.geometry(f"{width}x{height}+0+0")
     bob.geometry(f"{width}x{height}+{width}+0")
     port = alice.start_listen(0)          # 0 — система выберет свободный порт
     bob.start_connect("127.0.0.1", port)
 
 
+def open_three_windows(root):
+    """Алиса и Боб соединены не напрямую, а через Еву:  Алиса ⇄ Ева ⇄ Боб."""
+    alice = PeerWindow(root, "Алиса")
+    bob = PeerWindow(root, "Боб")
+    eve = EveWindow(root)
+    width = min(960, root.winfo_screenwidth() // 2)
+    height = min(820, root.winfo_screenheight() - 80)
+    alice.geometry(f"{width}x{height}+0+0")
+    bob.geometry(f"{width}x{height}+{width}+0")
+    # Ева — по центру снизу, поверх окон (отправка Боба и приём Алисы остаются видны)
+    eve.geometry(f"660x450+{width - 330}+{max(0, root.winfo_screenheight() - 520)}")
+    alice_port = alice.start_listen(0)
+    eve.connect_left("127.0.0.1", alice_port)      # Ева подключается к Алисе…
+    eve_port = eve.listen_right(0)
+    bob.start_connect("127.0.0.1", eve_port)       # …а Боб думает, что подключается к Алисе
+
+
 def open_one_window(root, name):
     window = PeerWindow(root, name)
-    window.geometry("900x640")
+    window.geometry("960x820")
 
 
 def show_launcher(root):
@@ -45,6 +63,8 @@ def show_launcher(root):
 
     ttk.Button(frame, text="Два окна на этом компьютере",
                command=lambda: choose(lambda: open_two_windows(root))).pack(fill="x", ipady=6)
+    ttk.Button(frame, text="Три окна: Алиса — Ева — Боб",
+               command=lambda: choose(lambda: open_three_windows(root))).pack(fill="x", ipady=6, pady=(6, 0))
     ttk.Separator(frame).pack(fill="x", pady=12)
     name = tk.StringVar(value="Алиса")
     row = ttk.Frame(frame)
@@ -63,6 +83,9 @@ def main():
     if args[:1] == ["--two"]:
         root.withdraw()
         open_two_windows(root)
+    elif args[:1] == ["--eve"]:
+        root.withdraw()
+        open_three_windows(root)
     elif args[:1] == ["--one"]:
         root.withdraw()
         open_one_window(root, args[1] if len(args) > 1 else "Абонент")

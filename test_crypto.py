@@ -6,10 +6,14 @@
 """
 
 import hashlib
+import io
 import queue
+import tokenize
 import unittest
+from datetime import datetime
 
 import elgamal
+import main
 import primes
 from net import Connection
 from sha256 import sha256
@@ -26,10 +30,11 @@ class ArithmeticTests(unittest.TestCase):
 
     def test_mod_pow_matches_builtin(self):
         for _ in range(200):
-            m = primes.random_bits(200) | 1
-            a, e = primes.random_bits(220), primes.random_bits(150)
+            m = primes.random_odd(200)
+            a, e = primes.random_below(2 ** 220), primes.random_below(2 ** 150)
             self.assertEqual(primes.mod_pow(a, e, m), pow(a, e, m))
         self.assertEqual(primes.mod_pow(5, 0, 7), 1)
+        self.assertEqual(primes.mod_pow(3, 13, 23), 9)
 
     def test_gcd_and_inverse(self):
         self.assertEqual(primes.gcd(240, 46), 2)
@@ -47,7 +52,67 @@ class ArithmeticTests(unittest.TestCase):
     def test_random_range_bounds(self):
         values = {primes.random_range(3, 7) for _ in range(500)}
         self.assertEqual(values, {3, 4, 5, 6, 7})
-        self.assertLessEqual(primes.random_bits(77).bit_length(), 77)
+        for bits in (2, 3, 77, 255):
+            n = primes.random_odd(bits)
+            self.assertEqual(n.bit_length(), bits)
+            self.assertEqual(n % 2, 1)
+
+    def test_random_is_roughly_uniform(self):
+        counts = [0] * 10
+        for _ in range(20000):
+            counts[primes.random_below(10)] += 1
+        self.assertTrue(all(1700 < c < 2300 for c in counts), counts)
+
+    def test_generator_constants(self):
+        M, A = primes.LCG_M, primes.LCG_A
+        self.assertEqual(M, 2 ** 61 - 1)
+        self.assertTrue(primes.is_prime(M))
+        # A — первообразный корень по модулю M  ⇒  период генератора M − 1
+        factors = [2, 3, 5, 7, 11, 13, 31, 41, 61, 151, 331, 1321]
+        rest = M - 1
+        for f in factors:
+            while rest % f == 0:
+                rest //= f
+        self.assertEqual(rest, 1)                         # это все простые делители M − 1
+        for f in factors:
+            self.assertNotEqual(pow(A, (M - 1) // f, M), 1)
+        fixed = primes.LCG_FIXED
+        self.assertEqual((A * fixed + primes.LCG_C) % M, fixed)
+
+    def test_sets_are_checked(self):
+        self.assertEqual(primes.STATE_SET, range(2 ** 61 - 1))
+        self.assertLessEqual(main.SEED_SET_SIZE, len(primes.STATE_SET))   # зёрна ⊂ состояния
+        with self.assertRaises(ValueError):
+            primes.set_seed(2 ** 61)                                   # вне множества состояний
+        with self.assertRaises(ValueError):
+            primes.check_in(10, range(3, 8), "x")
+        self.assertEqual(primes.check_in(5, range(3, 8), "x"), 5)
+        self.assertIn(primes.next_number(), primes.STATE_SET)
+
+    def test_same_seed_same_numbers(self):
+        primes.set_seed(42)
+        first = [primes.next_number() for _ in range(5)]
+        primes.set_seed(42)
+        self.assertEqual([primes.next_number() for _ in range(5)], first)
+        primes.set_seed(43)
+        self.assertNotEqual([primes.next_number() for _ in range(5)], first)
+
+    def test_seed_from_time_of_day(self):
+        self.assertEqual(main.seed_from_time(datetime(2026, 1, 1, 0, 0, 0, 0)), 0)
+        self.assertEqual(main.seed_from_time(datetime(2026, 1, 1, 23, 59, 59, 999999)),
+                         main.SEED_SET_SIZE - 1)
+        self.assertEqual(main.SEED_SET_SIZE, 86400000000)
+        self.assertEqual(len(main.SEED_SET), main.SEED_SET_SIZE)
+        self.assertIn(main.seed_from_time(datetime.now()), main.SEED_SET)
+
+    def test_no_bit_operations_in_crypto_code(self):
+        """В primes.py и elgamal.py нет xor, and, or, not и сдвигов — только арифметика."""
+        forbidden = {"^", "&", "|", "~", "<<", ">>", "^=", "&=", "|=", "<<=", ">>="}
+        for name in ("primes.py", "elgamal.py"):
+            with open(name, encoding="utf-8") as f:
+                tokens = tokenize.generate_tokens(io.StringIO(f.read()).readline)
+                used = {tok.string for tok in tokens if tok.type == tokenize.OP} & forbidden
+            self.assertEqual(used, set(), name)
 
     def test_sha256_matches_hashlib(self):
         for data in [b"", b"abc", b"a" * 55, b"a" * 56, b"a" * 64, b"x" * 1000,

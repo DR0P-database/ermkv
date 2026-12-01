@@ -9,12 +9,27 @@
 """
 
 import sys
-import time
 import tkinter as tk
+from datetime import datetime
 from tkinter import ttk
 
 import primes
 from gui import EveWindow, PeerWindow
+
+
+# Множество, из которого берётся зерно генератора случайных чисел:
+# момент времени внутри суток с точностью до микросекунды, то есть целое
+# число от 0 (00:00:00.000000) до 86 399 999 999 (23:59:59.999999).
+SEED_SET_SIZE = 24 * 60 * 60 * 1000000          # 86 400 000 000 значений
+SEED_SET = range(SEED_SET_SIZE)                 # само множество {0, 1, …, 86 399 999 999}
+
+
+def seed_from_time(now):
+    """Время суток → номер микросекунды от полуночи."""
+    seed = ((now.hour * 60 + now.minute) * 60 + now.second) * 1000000 + now.microsecond
+    if seed not in SEED_SET:
+        raise ValueError(f"зерно {seed} не входит в множество 0…{SEED_SET_SIZE - 1}")
+    return seed
 
 
 def open_two_windows(root):
@@ -77,7 +92,11 @@ def show_launcher(root):
 
 
 def main():
-    primes.set_seed(time.time_ns())      # зерно генератора случайных чисел — текущее время
+    now = datetime.now()
+    seed = seed_from_time(now)                     # элемент множества SEED_SET
+    primes.set_seed(seed)
+    primes.seed_info = (f"время {now:%H:%M:%S.%f} → зерно {seed} "
+                        f"из множества 0…{SEED_SET_SIZE - 1}")
     root = tk.Tk()
     args = sys.argv[1:]
     if args[:1] == ["--two"]:

@@ -102,6 +102,8 @@ class PeerWindow(tk.Toplevel):
         self.build_exchange()
         self.log_box = ScrolledText(self, height=4, state="disabled")
         self.log_box.pack(fill="x", padx=8, pady=(0, 8))
+        if primes.seed_info:
+            self.log("Генератор случайных чисел: " + primes.seed_info)
         self.after(100, self.poll_events)
 
     # ---------------------------------------------------------------- вид
@@ -306,7 +308,7 @@ class PeerWindow(tk.Toplevel):
 
         def work():   # до пары секунд — считаем в фоне, чтобы окно не зависало
             start = time.time()
-            log = []
+            log = [f"Генератор: x = (A·x + C) mod M, {primes.seed_info}", ""] if primes.seed_info else []
             keys = elgamal.generate_keys(bits, log)
             self.events.put(("keys", keys, log, time.time() - start))
 

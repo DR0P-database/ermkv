@@ -89,12 +89,14 @@ def verdict(label, ok, text):
 class PeerWindow(tk.Toplevel):
     main_window = True
 
-    def __init__(self, master, name, authorities=(), ca_index=0):
-        """authorities — известные УЦ: список (название, хост, порт)."""
+    def __init__(self, master, name, authorities=(), ca_index=0, peers=()):
+        """authorities — известные УЦ: [(название, хост, порт), ...];
+        peers — известные собеседники: [(название, хост, порт), ...]."""
         super().__init__(master)
         self.name = name
         self.partner_name = "собеседник"
         self.my_cert = None           # свой сертификат (C_A) s/k_Y
+        self.my_root_cert = None      # сертификат Корневого УЦ (якорь доверия), если мой УЦ — дочерний
         self.my_keys = None           # свои ключи, выданные УЦ (с закрытыми)
         self.my_ca_address = None     # (хост, порт) своего УЦ
         self.registration_log = []
@@ -107,9 +109,14 @@ class PeerWindow(tk.Toplevel):
         self.sender_keys = None       # K отправителя последнего сообщения (из msg_cert)
         self.packet = None            # пакет, готовый к отправке
         self.keys_window = None
+        self.auto_listen_port = None  # если задан — при разрыве снова ждём подключения на этом порту
+        self.peers = list(peers)
+        self._closing = False
 
-        ip = my_ip()
-        self.title(f"{name} — клиент удостоверяющего центра (мой IP {ip})")
+        self.my_ip = my_ip()
+        self.listening_port = None
+        self.peer_endpoint = None
+        self.title(f"{name} ({self.my_ip}) — клиент удостоверяющего центра")
         self.protocol("WM_DELETE_WINDOW", self.close)
         menu = tk.Menu(self)
         menu.add_command(label="Ключи", command=self.show_keys)
@@ -123,7 +130,8 @@ class PeerWindow(tk.Toplevel):
         self.conn = Connection(on_message=lambda kind, text: self.events.put(("message", kind, text)),
                                on_status=lambda text: self.events.put(("status", text)))
 
-        self.build_connection(ip)
+        self.build_identity()
+        self.build_connection(self.my_ip)
         self.build_ca(authorities, ca_index)
         self.build_tabs()
         self.log_box = ScrolledText(self, height=5, state="disabled")
@@ -132,23 +140,101 @@ class PeerWindow(tk.Toplevel):
             self.log("Генератор случайных чисел: " + primes.seed_info)
         self.log("Шаг 1: зарегистрируйтесь в УЦ. Шаг 2: отправьте сертификат собеседнику. "
                  "Шаг 3: подпишите, зашифруйте и отправьте сообщение.")
+        self.refresh_identity()
         self.after(100, self.poll_events)
 
     # ---------------------------------------------------------------- вид
 
+    def build_identity(self):
+        bar = ttk.Frame(self, padding=(8, 6, 8, 0))
+        bar.pack(fill="x")
+        self.identity_label = tk.Label(bar, font=("TkDefaultFont", 10, "bold"), fg="#1a4e8a", anchor="w")
+        self.identity_label.pack(side="left", fill="x", expand=True)
+
+    def refresh_identity(self):
+        port_part = f":{self.listening_port}" if self.listening_port else ""
+        addr_text = f"{self.my_ip}{port_part}"
+        ca_text = self.my_cert.issuer if self.my_cert else "не зарегистрирован"
+        if self.conn.sock is not None:
+            peer_addr = f" ({self.peer_endpoint})" if self.peer_endpoint else ""
+            conn_text = f"связь с «{self.partner_name}»{peer_addr}"
+        elif self.listening_port:
+            conn_text = f"жду подключения на порту {self.listening_port}"
+        else:
+            conn_text = "нет связи"
+        self.identity_label.configure(text=f"Я: {self.name}   |   Мой адрес: {addr_text}   |   УЦ: {ca_text}   |   {conn_text}")
+        self.title(f"{self.name} ({addr_text}) — клиент УЦ")
+
     def build_connection(self, ip):
-        bar = ttk.LabelFrame(self, text="Соединение с собеседником", padding=6)
-        bar.pack(fill="x", padx=8, pady=(8, 4))
-        self.host = tk.StringVar(value=ip)
-        self.port = tk.StringVar(value="5000")
-        ttk.Label(bar, text="Адрес").pack(side="left")
-        ttk.Entry(bar, textvariable=self.host, width=15).pack(side="left", padx=4)
-        ttk.Label(bar, text="Порт").pack(side="left")
-        ttk.Entry(bar, textvariable=self.port, width=6).pack(side="left", padx=4)
-        ttk.Button(bar, text="Ждать", command=self.on_listen).pack(side="left", padx=(8, 0))
-        ttk.Button(bar, text="Подключиться", command=self.on_connect).pack(side="left", padx=4)
-        self.status = ttk.Label(bar, text="● нет связи", foreground="red")
+        bar = ttk.LabelFrame(self, text="Сеть: мой порт (ждать) и подключение к собеседнику (IP:порт)", padding=6)
+        bar.pack(fill="x", padx=8, pady=(4, 4))
+        row1 = ttk.Frame(bar)
+        row1.pack(fill="x")
+        self.my_port = tk.StringVar(value="5001")
+        self.host = tk.StringVar(value="127.0.0.1")
+        self.port = tk.StringVar(value="5002")
+        ttk.Label(row1, text="Мой порт").pack(side="left")
+        ttk.Entry(row1, textvariable=self.my_port, width=6).pack(side="left", padx=(4, 2))
+        ttk.Button(row1, text="Ждать", command=self.on_listen).pack(side="left", padx=(2, 8))
+
+        ttk.Separator(row1, orient="vertical").pack(side="left", fill="y", padx=4)
+        ttk.Label(row1, text="К кому: IP").pack(side="left", padx=(4, 0))
+        ttk.Entry(row1, textvariable=self.host, width=14).pack(side="left", padx=4)
+        ttk.Label(row1, text="Порт").pack(side="left")
+        ttk.Entry(row1, textvariable=self.port, width=6).pack(side="left", padx=4)
+        ttk.Button(row1, text="Подключиться", command=self.on_connect).pack(side="left", padx=4)
+        ttk.Button(row1, text="Отключиться", command=self.on_disconnect).pack(side="left")
+        self.status = ttk.Label(row1, text="● нет связи", foreground="red")
         self.status.pack(side="left", padx=8)
+
+        self.peer_row = ttk.Frame(bar)
+        ttk.Label(self.peer_row, text="Собеседник").pack(side="left")
+        self.peer_choice = ttk.Combobox(self.peer_row, state="readonly", width=34)
+        self.peer_choice.pack(side="left", padx=4)
+        self.peer_choice.bind("<<ComboboxSelected>>", self.on_peer_selected)
+        ttk.Button(self.peer_row, text="Переключиться", command=self.on_switch_peer).pack(side="left")
+        if self.peers:
+            self.set_peers(self.peers)
+
+    def set_peers(self, peers):
+        """Заполнить список известных собеседников [(имя, хост, порт), ...]."""
+        self.peers = list(peers)
+        values = [f"{title} — {host}:{port}" for title, host, port in self.peers]
+        self.peer_choice.configure(values=values)
+        if values:
+            self.peer_choice.set(values[0])
+            if len(values) > 1:
+                self.peer_row.pack(fill="x", pady=(4, 0))
+
+    def on_peer_selected(self, _event=None):
+        try:
+            host, port = parse_address(self.peer_choice.get())
+            self.host.set(host)
+            self.port.set(str(port))
+        except ValueError:
+            pass
+
+    def on_switch_peer(self):
+        self.on_peer_selected()
+        if self.conn.sock is not None:
+            self.conn.close()
+        self.reset_partner()
+        self.after(150, self.on_connect)
+
+    def reset_partner(self):
+        """Сбросить сертификат предыдущего собеседника при смене подключения."""
+        self.partner_cert = None
+        self.partner_check = None
+        self.partner_keys = None
+        self.msg_cert = None
+        self.msg_check = None
+        self.msg_check_log = []
+        self.sender_keys = None
+        self.packet = None
+        set_text(self.partner_cert_box, "")
+        set_text(self.partner_check_box, "")
+        self.partner_verdict.configure(text="Сертификат ещё не получен", fg=GREY)
+        self.update_cert_status()
 
     def build_ca(self, authorities, ca_index):
         bar = ttk.LabelFrame(self, text="Удостоверяющий центр", padding=6)
@@ -333,8 +419,26 @@ class PeerWindow(tk.Toplevel):
                               foreground="green" if connected else "red")
         self.log(text)
         if connected:
+            try:
+                peer_ip, peer_port = self.conn.sock.getpeername()
+                self.peer_endpoint = f"{peer_ip}:{peer_port}"
+            except OSError:
+                self.peer_endpoint = None
             journal.log(self.name, "подключились к собеседнику")
             self.send("HELLO", self.name)
+        else:
+            self.peer_endpoint = None
+            if self.auto_listen_port is not None and not self._closing:
+                self.after(200, self._relisten)
+        self.refresh_identity()
+
+    def _relisten(self):
+        if self._closing or self.conn.sock is not None or self.auto_listen_port is None:
+            return
+        try:
+            self.start_listen(self.auto_listen_port, auto_relisten=True)
+        except OSError:
+            self.after(400, self._relisten)
 
     def on_log(self, text):
         self.log(text)
@@ -345,8 +449,12 @@ class PeerWindow(tk.Toplevel):
     def on_message(self, kind, text):
         self.net_log("←", self.partner_name, kind, text)
         if kind == "HELLO":
+            old_partner = self.partner_name
             self.partner_name = text
             self.status.configure(text=f"● {text}")
+            self.refresh_identity()
+            if old_partner != "собеседник" and old_partner != text:
+                self.reset_partner()
         elif kind == "CERT":
             try:
                 cert = ca.Certificate.from_text(text)
@@ -362,7 +470,7 @@ class PeerWindow(tk.Toplevel):
             self.check_certificate(cert, "cert")
         elif kind == "MSG":
             try:
-                cert, _, packet = ca.unpack_message(text)
+                cert, _, packet, attached_sub, _ = ca.unpack_message_full(text)
                 encrypted, hash_text, (r, s) = elgamal.packet_from_text(packet)
             except ValueError as e:
                 self.log(f"Пакет отклонён: {e}")
@@ -378,31 +486,49 @@ class PeerWindow(tk.Toplevel):
             self.sender_info.set(f"{cert.describe()} — проверяется…")
             for label in (self.verdict_author, self.verdict_intact, self.verdict_ca, self.verdict_final):
                 label.configure(text=" ")
+            extra = f" + приложен {attached_sub.describe()}" if attached_sub else ""
             self.log(f"Получено от {self.partner_name}: (m) s/k (зашифр. текст + хеш + подпись) "
-                     f"и сертификат {cert.describe()}")
+                     f"и сертификат {cert.describe()}{extra}")
             self.tabs.select(self.tab_messages)
             journal.log(self.partner_name + " -> " + self.name, "MSG, пришло сообщение: шифротекст + H + r, s + сертификат №"
-                + cert.serial + " (" + cert.owner + ", выдал " + cert.issuer + ")")
-            self.check_certificate(cert, "msg")
+                + cert.serial + " (" + cert.owner + ", выдал " + cert.issuer + ")" + extra)
+            self.check_certificate(cert, "msg", attached_sub_cert=attached_sub)
 
     # ------------------------------------------------------- соединение
 
-    def start_listen(self, port):
+    def start_listen(self, port, auto_relisten=False):
         port = self.conn.listen(port)
-        self.port.set(str(port))
+        self.listening_port = port
+        self.my_port.set(str(port))
+        if auto_relisten:
+            self.auto_listen_port = port
         self.status.configure(text=f"● ждём на порту {port}", foreground="orange")
+        self.refresh_identity()
         return port
 
     def start_connect(self, host, port):
+        self.auto_listen_port = None
         self.host.set(host)
         self.port.set(str(port))
         self.conn.connect(host, port)
+        self.refresh_identity()
 
     def on_listen(self):
-        self.try_network(lambda: self.start_listen(int(self.port.get())))
+        self.try_network(lambda: self.start_listen(int(self.my_port.get()), auto_relisten=True))
 
     def on_connect(self):
         self.try_network(lambda: self.start_connect(self.host.get().strip(), int(self.port.get())))
+
+    def on_disconnect(self):
+        self.auto_listen_port = None
+        self.listening_port = None
+        self.peer_endpoint = None
+        if self.conn.sock is not None:
+            self.conn.close()
+        self.reset_partner()
+        self.status.configure(text="● нет связи", foreground="red")
+        self.refresh_identity()
+        self.log("Соединение разорвано")
 
     def try_network(self, action):
         if self.conn.sock is not None:
@@ -449,11 +575,12 @@ class PeerWindow(tk.Toplevel):
                    "1) Запрос INFO: получаем сертификат УЦ с его открытым ключом K_Y"]
             try:
                 ca_cert = ca.Certificate.from_text(ask("INFO", ""))
-                journal.log(name + " -> " + ca_cert.owner, "INFO, получили сертификат УЦ, ключ УЦ y = "
-                    + cut(ca_cert.get(ca.F_CA_Y)))
-                log.append(f"   получен {ca_cert.describe()}, K_Y: y = {ca_cert.get(ca.F_CA_Y)}")
+                ca_pub = ca_cert.subject_keys()
+                journal.log(name + " -> " + ca_cert.owner, "INFO, получили сертификат УЦ (" + ca_cert.kind
+                    + "), ключ УЦ y = " + cut(ca_pub.y_sign))
+                log.append(f"   получен {ca_cert.describe()} ({ca_cert.kind}), K_Y: y = {ca_pub.y_sign}")
                 log.append("2) Закрытый ключ нельзя присылать открытым текстом — готовим временный ключ:")
-                t, transport = ca.make_transport_key(ca_cert.ca_key(), log)
+                t, transport = ca.make_transport_key(ca_pub, log)
                 journal.log(name, "t = " + cut(t) + " (секрет), T = g^t mod p = " + cut(transport))
                 journal.log(name + " -> " + ca_cert.owner, "REGISTER, имя = " + name + ", полномочия = " + role
                             + ", T = " + cut(transport))
@@ -465,24 +592,34 @@ class PeerWindow(tk.Toplevel):
                 cert, blocks = ca.parse_registration_reply(reply)
                 log.append(f"   получены сертификат и {len(blocks)} зашифрованных блоков с k_A")
                 keys = ca.accept_registration(cert, blocks, t, name, log)
+                root_cert = None
+                try:
+                    rk, rtext = request(host, port, "ROOT", "")
+                    if rk == "ROOT":
+                        root_cert = ca.Certificate.from_text(rtext)
+                        log.append(f"   якорь доверия: Корневой УЦ «{root_cert.owner}» (y = {root_cert.get(ca.F_CA_Y)})")
+                except (OSError, ValueError):
+                    pass
                 journal.log(name, "получили сертификат №" + cert.serial + ", расшифровали своим t: x_sign = "
                             + cut(keys.x_sign) + ", x_enc = " + cut(keys.x_enc))
                 journal.log(name, "проверка: g^x_sign = y_sign ok, g^x_enc = y_enc ok, подпись УЦ V = 0")
                 journal.log(name, "регистрация ок")
-                self.events.put(("registered", cert, keys, log, (host, port)))
+                self.events.put(("registered", cert, keys, log, (host, port), root_cert))
             except (OSError, ValueError) as e:
                 log.append(f"ОШИБКА: {e}")
                 self.events.put(("register_failed", str(e), log))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def on_registered(self, cert, keys, log, address):
+    def on_registered(self, cert, keys, log, address, root_cert=None):
         had_cert = self.my_cert is not None
         self.my_cert, self.my_keys, self.registration_log, self.my_ca_address = cert, keys, log, address
+        self.my_root_cert = root_cert
         set_text(self.my_cert_box, cert.to_text())
         set_text(self.reg_box, "\n".join(log))
         self.tabs.select(self.tab_reg)
         self.update_cert_status()
+        self.refresh_identity()
         self.log(f"Зарегистрирован: {cert.describe()}. Проверка (v): V = 0 — регистрация правильная")
         if self.partner_cert is not None:
             self.log("Мой УЦ изменился — проверяю сертификат собеседника заново")
@@ -510,7 +647,7 @@ class PeerWindow(tk.Toplevel):
 
     # ------------------------------------------------------- проверка сертификата
 
-    def check_certificate(self, cert, purpose):
+    def check_certificate(self, cert, purpose, attached_sub_cert=None):
         """purpose = "cert" — присланный сертификат собеседника, "msg" — приложенный к сообщению."""
         if self.my_cert is None:
             self.log("Я ещё не зарегистрирован в УЦ — нечем проверить сертификат (нет K_Y1 своего УЦ). "
@@ -520,26 +657,64 @@ class PeerWindow(tk.Toplevel):
             return
         host, port = self.my_ca_address
         my_cert = self.my_cert
-
-        def find_cross(key):
-            """Спросить свой УЦ: доверяет ли он УЦ с ключом key (есть ли кросс-сертификат)."""
-            address = f"мой УЦ {host}:{port}"
-            self.events.put(("net", "→", address, "TRUST", ca.key_to_text(key)))
-            try:
-                kind, text = request(host, port, "TRUST", ca.key_to_text(key))
-                answer = "да, есть кросс-сертификат" if kind == "CROSS" else "нет (" + text + ")"
-                journal.log(self.name + " -> " + my_cert.issuer, "TRUST, доверяешь УЦ с y = " + cut(key.y_sign)
-                    + "? ответ: " + answer)
-            except OSError as e:
-                self.events.put(("log", f"Мой УЦ недоступен: {e}"))
-                return None
-            self.events.put(("net", "←", address, kind, text))
-            return ca.Certificate.from_text(text) if kind == "CROSS" else None
+        known_root = self.my_root_cert
 
         def work():
+            trust_cache = {}
+            my_root = known_root
+            if my_root is None:
+                try:
+                    rk, rtext = request(host, port, "ROOT", "")
+                    if rk == "ROOT":
+                        my_root = ca.Certificate.from_text(rtext)
+                except (OSError, ValueError):
+                    pass
+
+            def query_trust(key):
+                if "done" in trust_cache:
+                    return trust_cache["done"]
+                address = f"мой УЦ {host}:{port}"
+                self.events.put(("net", "→", address, "TRUST", ca.key_to_text(key)))
+                try:
+                    kind, text = request(host, port, "TRUST", ca.key_to_text(key))
+                    if kind == "CROSS":
+                        answer = "да, есть кросс-сертификат"
+                    elif kind == "CHAIN":
+                        answer = "да, цепочка через Корневой УЦ"
+                    else:
+                        answer = "нет (" + text + ")"
+                    journal.log(self.name + " -> " + my_cert.issuer, "TRUST, доверяешь УЦ с y = " + cut(key.y_sign)
+                        + "? ответ: " + answer)
+                except OSError as e:
+                    self.events.put(("log", f"Мой УЦ недоступен: {e}"))
+                    trust_cache["done"] = ("NONE", "")
+                    return trust_cache["done"]
+                self.events.put(("net", "←", address, kind, text))
+                trust_cache["done"] = (kind, text)
+                return kind, text
+
+            def find_cross(key):
+                kind, text = query_trust(key)
+                return ca.Certificate.from_text(text) if kind == "CROSS" else None
+
+            def find_hierarchy(key):
+                kind, text = query_trust(key)
+                if kind == "CHAIN":
+                    certs = ca.unpack_certs(text)
+                    if len(certs) >= 3:
+                        return certs[0], certs[1], certs[2]
+                return None
+
             log = []
-            result = ca.check_certificate(cert, my_cert, now_text(), find_cross, log)
-            self.events.put(("checked", purpose, cert, result, log))
+            result = ca.check_certificate(
+                cert, my_cert, now_text(),
+                find_cross=find_cross, log=log,
+                find_hierarchy=find_hierarchy,
+                my_root_cert=my_root,
+                attached_sub_cert=attached_sub_cert,
+            )
+            discovered_root = result.chain[0] if result.chain else my_root
+            self.events.put(("checked", purpose, cert, result, log, discovered_root))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -552,7 +727,14 @@ class PeerWindow(tk.Toplevel):
             journal.log(self.name, "ключом своего УЦ: V = 1 -> другой УЦ (" + cert.issuer + ")")
             journal.log(self.name, "кросс-сертификат №" + result.cross.serial + " проверили ключом своего УЦ: V = 0")
             journal.log(self.name, "сертификат " + cert.owner + " проверили ключом " + cert.issuer + ": V = 0")
-            journal.log(self.name, "цепочка: " + self.my_cert.issuer + " -> " + cert.issuer + " -> " + cert.owner)
+            journal.log(self.name, "цепочка (кросс): " + self.my_cert.issuer + " -> " + cert.issuer + " -> " + cert.owner)
+        elif result.chain is not None:
+            root_cert, _, their_sub = result.chain
+            journal.log(self.name, "ключом своего УЦ: V = 1 -> другой дочерний УЦ (" + cert.issuer + ")")
+            journal.log(self.name, "проверили сертификат дочернего УЦ №" + their_sub.serial + " ключом Корневого УЦ «"
+                        + root_cert.owner + "»: V = 0")
+            journal.log(self.name, "сертификат " + cert.owner + " проверили ключом " + cert.issuer + ": V = 0")
+            journal.log(self.name, "цепочка (иерархия): " + root_cert.owner + " -> " + their_sub.owner + " -> " + cert.owner)
         else:
             journal.log(self.name, "ключом своего УЦ: V = 1")
         journal.log(self.name, "срок действия: " + ("ok" if result.date_ok else "истек"))
@@ -562,7 +744,9 @@ class PeerWindow(tk.Toplevel):
         else:
             journal.log(self.name, "сертификат НЕ принят: " + result.reason)
 
-    def on_checked(self, purpose, cert, result, log):
+    def on_checked(self, purpose, cert, result, log, discovered_root=None):
+        if discovered_root is not None and self.my_root_cert is None:
+            self.my_root_cert = discovered_root
         self.print_check(cert, result)
         if purpose == "cert":
             if cert is not self.partner_cert:
@@ -812,6 +996,8 @@ class PeerWindow(tk.Toplevel):
             self.check_signature(new, [f"АТАКА: «{new}» подписано угаданным x' = {primes.short(guess_x)}"])
 
     def close(self):
+        self._closing = True
+        self.auto_listen_port = None
         self.conn.close()
         close_window(self)
 
@@ -824,16 +1010,18 @@ class KeysWindow(tk.Toplevel):
     MY_FIELDS = [("p", "p"), ("g", "g"), ("y_sign", "y_sign — открытый"), ("x_sign", "x_sign — закрытый"),
                  ("y_enc", "y_enc — открытый"), ("x_enc", "x_enc — закрытый")]
     CA_FIELDS = [("p", "p"), ("g", "g"), ("y_sign", "y — открытый K_Y1")]
+    ROOT_FIELDS = [("p", "p"), ("g", "g"), ("y_sign", "y — открытый K_Root")]
     PARTNER_FIELDS = [("p", "p"), ("g", "g"), ("y_sign", "y_sign — открытый"), ("y_enc", "y_enc — открытый")]
 
     def __init__(self, peer):
         super().__init__(peer)
         self.peer = peer
         self.title(f"Ключи — {peer.name}")
-        self.geometry("900x760")
-        self.groups = [self.build_group(fields) for fields in (self.MY_FIELDS, self.CA_FIELDS, self.PARTNER_FIELDS)]
+        self.geometry("900x840")
+        self.groups = [self.build_group(fields) for fields in
+                       (self.MY_FIELDS, self.CA_FIELDS, self.ROOT_FIELDS, self.PARTNER_FIELDS)]
         ttk.Label(self, text="Как получены мои ключи (регистрация в УЦ)").pack(anchor="w", padx=8)
-        self.trace = text_box(self, 10, readonly=True, mono=True)
+        self.trace = text_box(self, 9, readonly=True, mono=True)
         self.trace.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         self.refresh()
 
@@ -848,10 +1036,14 @@ class KeysWindow(tk.Toplevel):
     def refresh(self):
         peer = self.peer
         ca_key = peer.my_cert.ca_key() if peer.my_cert else None
+        root_key = peer.my_root_cert.ca_key() if peer.my_root_cert else None
         partner = peer.partner_cert.owner if peer.partner_cert else "собеседника"
-        titles = ["Мои — выданы УЦ при регистрации", "Открытый ключ моего УЦ (из моего сертификата)",
+        root_name = peer.my_root_cert.owner if peer.my_root_cert else "нет (не в иерархии)"
+        titles = ["Мои — выданы УЦ при регистрации",
+                  "Открытый ключ моего УЦ (из моего сертификата)",
+                  f"Открытый ключ Корневого УЦ (якорь доверия: {root_name})",
                   f"Открытые ключи «{partner}» — из его сертификата"]
-        for (frame, fields), keys, title in zip(self.groups, (peer.my_keys, ca_key, peer.partner_keys), titles):
+        for (frame, fields), keys, title in zip(self.groups, (peer.my_keys, ca_key, root_key, peer.partner_keys), titles):
             frame.configure(text=f"{title}: p — {keys.p.bit_length()} бит" if keys else title)
             for key, var in fields.items():
                 var.set(str(getattr(keys, key)) if keys else "")
@@ -891,8 +1083,8 @@ class AttackWindow(tk.Toplevel):
                 ttk.Label(frame, text=goal, foreground=GREY).grid(row=row, column=1, padx=8, sticky="w")
         frame = ttk.LabelFrame(self, text="Посередине (Ева)", padding=8)
         frame.pack(fill="x", padx=8, pady=(4, 8))
-        ttk.Label(frame, text="Режим «Алиса — Ева — Боб» в окне запуска: подмена текста и поддельный "
-                              "сертификат от «своего» УЦ").pack(anchor="w")
+        ttk.Label(frame, text="Режимы «Алиса — Ева — Боб» и «Иерархия + Ева» в окне запуска: "
+                              "подмена текста, поддельный УЦ и поддельный дочерний УЦ").pack(anchor="w")
 
 
 # ===========================================================================
@@ -914,6 +1106,10 @@ class EveWindow(tk.Toplevel):
         self.waiting = {"A": [], "B": []}    # что ещё не доставлено (нет связи)
         self.held = []                       # перехваченные сообщения: (откуда, пакет)
         self.fake_ca = None                  # «свой» УЦ Евы — для поддельных сертификатов
+        self.fake_root_ca = None             # «поддельный Корневой УЦ» Евы — для поддельного дочернего УЦ
+        self.attached_sub_cert_text = None   # приложенный поддельный сертификат дочернего УЦ
+        self.auto_listen = {}                # {side: port} для авто-перезапуска прослушивания
+        self._closing = False
         self.events = queue.Queue()
         self.links = {side: Connection(
             on_message=lambda kind, text, side=side: self.events.put(("message", side, kind, text)),
@@ -947,8 +1143,10 @@ class EveWindow(tk.Toplevel):
         buttons = ttk.Frame(box)
         buttons.grid(row=8, column=0, columnspan=2, sticky="ew", pady=(4, 0))
         ttk.Button(buttons, text="Подставить свой текст", command=self.on_substitute).pack(side="left")
-        ttk.Button(buttons, text="Свой текст + своя подпись + поддельный сертификат",
+        ttk.Button(buttons, text="Поддельный УЦ + своя подпись",
                    command=self.on_fake_cert).pack(side="left", padx=4)
+        ttk.Button(buttons, text="Поддельный дочерний УЦ + своя подпись",
+                   command=self.on_fake_sub_ca).pack(side="left", padx=4)
         ttk.Button(buttons, text="Переслать", command=self.on_forward).pack(side="right")
 
         self.log_box = ScrolledText(self, height=6, state="disabled")
@@ -956,8 +1154,10 @@ class EveWindow(tk.Toplevel):
         self.show_held()
         self.after(100, self.poll_events)
 
-        def create():        # «свой» УЦ Евы: настоящий по устройству, но ему никто не доверяет
-            self.events.put(("fake_ca", ca.CertificationAuthority("УЦ Евы", bits, *validity(3650))))
+        def create():        # «свои» поддельные УЦ Евы: настоящий по устройству, но им никто не доверяет
+            fake_root = ca.CertificationAuthority("Корневой УЦ", bits, *validity(3650))
+            fake_sub = ca.CertificationAuthority("УЦ Евы", bits, *validity(3650), role="sub")
+            self.events.put(("fake_ca", fake_sub, fake_root))
 
         threading.Thread(target=create, daemon=True).start()
 
@@ -967,9 +1167,21 @@ class EveWindow(tk.Toplevel):
         """Подключиться к тому, кто ждёт (Алиса)."""
         self.links["A"].connect(host, port)
 
+    def listen_left(self, port):
+        """Ждать подключения слева (Алиса). Возвращает порт."""
+        p = self.links["A"].listen(port)
+        self.auto_listen["A"] = p
+        return p
+
+    def connect_right(self, host, port):
+        """Подключиться справа (например, к Карлу)."""
+        self.links["B"].connect(host, port)
+
     def listen_right(self, port):
         """Ждать второго (Боба). Возвращает порт."""
-        return self.links["B"].listen(port)
+        p = self.links["B"].listen(port)
+        self.auto_listen["B"] = p
+        return p
 
     def log(self, message):
         append_text(self.log_box, time.strftime("%H:%M:%S  ") + message + "\n")
@@ -978,14 +1190,27 @@ class EveWindow(tk.Toplevel):
         while not self.events.empty():
             event = self.events.get()
             if event[0] == "status":
-                self.deliver(event[1])        # связь появилась — доставляем накопленное
+                side = event[1]
+                if self.links[side].sock is not None:
+                    self.deliver(side)        # связь появилась — доставляем накопленное
+                elif side in self.auto_listen and not self._closing:
+                    self.after(200, lambda s=side: self._relisten(s))
             elif event[0] == "fake_ca":
-                self.fake_ca = event[1]
-                self.log("Ева создала свой «УЦ» — для поддельных сертификатов")
-                journal.log("Ева", "сделали свой УЦ для подделки сертификатов")
+                self.fake_ca, self.fake_root_ca = event[1], event[2]
+                self.log("Ева создала свой поддельный УЦ и поддельный «Корневой УЦ» — для подделки сертификатов")
+                journal.log("Ева", "сделали свой поддельный УЦ и поддельный «Корневой УЦ»")
             else:
                 self.on_message(*event[1:])
-        self.after(100, self.poll_events)
+        if self.winfo_exists():
+            self.after(100, self.poll_events)
+
+    def _relisten(self, side):
+        if self._closing or self.links[side].sock is not None or side not in self.auto_listen:
+            return
+        try:
+            self.links[side].listen(self.auto_listen[side])
+        except OSError:
+            self.after(400, lambda s=side: self._relisten(s))
 
     def other(self, side):
         return "B" if side == "A" else "A"
@@ -1026,6 +1251,8 @@ class EveWindow(tk.Toplevel):
             journal.log("Ева", "пропустили " + kind + " " + self.names[side] + " -> " + self.names[to] + " без изменений")
 
     def close(self):
+        self._closing = True
+        self.auto_listen.clear()
         for link in self.links.values():
             link.close()
         close_window(self)
@@ -1036,6 +1263,7 @@ class EveWindow(tk.Toplevel):
         self.queue_label.configure(text=f"в очереди: {len(self.held)}" if self.held else "")
 
     def show_held(self):
+        self.attached_sub_cert_text = None
         if not self.held:
             self.box.configure(text="Перехвачено: пока ничего")
             for box in (self.cert_box, self.encrypted):
@@ -1045,8 +1273,9 @@ class EveWindow(tk.Toplevel):
             return
         side, message = self.held[0]
         try:
-            _, cert_text, packet = ca.unpack_message(message)
+            _, cert_text, packet, _, sub_text = ca.unpack_message_full(message)
             encrypted, hash_text, (r, s) = elgamal.packet_from_text(packet)
+            self.attached_sub_cert_text = sub_text
         except ValueError as e:
             self.log(f"Перехваченный пакет не разобран: {e}")
             cert_text, encrypted, hash_text, r, s = "", message, "", "", ""
@@ -1103,6 +1332,7 @@ class EveWindow(tk.Toplevel):
         text = self.own_text.get()
         H, (r, s) = elgamal.sign(text, eve)
         blocks = elgamal.encrypt(text, receiver.subject_keys())
+        self.attached_sub_cert_text = None
         set_text(self.cert_box, cert.to_text())
         set_text(self.encrypted, elgamal.blocks_to_text(blocks))
         self.hash.set(elgamal.hash_hex(H))
@@ -1114,6 +1344,47 @@ class EveWindow(tk.Toplevel):
             + "\" со своим ключом y_sign = " + cut(eve.y_sign))
         journal.log("Ева", "подписали свой текст \"" + text + "\" своим ключом, зашифровали ключом " + receiver.owner)
 
+    def on_fake_sub_ca(self):
+        """Атака «поддельный дочерний УЦ»: Ева создаёт поддельный дочерний УЦ с именем настоящего,
+        подписывает его своим поддельным «Корневым УЦ», выпускает себе клиентский сертификат и
+        прикладывает к сообщению поддельный сертификат дочернего УЦ."""
+        if not self.held or self.receiver() is None:
+            return
+        if self.fake_ca is None or self.fake_root_ca is None:
+            messagebox.showinfo("Ева", "Поддельные УЦ Евы ещё создаются, повторите через секунду.", parent=self)
+            return
+        receiver = self.receiver()
+        try:
+            original, _, _ = ca.unpack_message(self.held[0][1])
+            owner, issuer = original.owner, original.issuer
+        except ValueError:
+            owner, issuer = self.names[self.held[0][0]], "Дочерний УЦ-1"
+        fake_sub = self.fake_ca
+        fake_root = self.fake_root_ca
+        fake_sub.name = issuer
+        fake_root.name = "Корневой УЦ"
+        # Поддельный «Корневой УЦ» подписывает поддельный «Дочерний УЦ»
+        sub_self = fake_sub.issue(ca.KIND_ROOT, issuer, "дочерний УЦ", fake_sub.public_key(), *validity(3650))
+        fake_sub_cert = fake_root.certify_sub_ca(sub_self, *validity(365))
+        p, g = fake_sub.keys.p, fake_sub.keys.g
+        x_sign, x_enc = primes.random_range(2, p - 2), primes.random_range(2, p - 2)
+        eve = elgamal.Keys(p, None, g, primes.mod_pow(g, x_sign, p), primes.mod_pow(g, x_enc, p), x_sign, x_enc)
+        cert = fake_sub.issue(ca.KIND_CLIENT, owner, DEFAULT_ROLE, eve, *validity(365))
+        text = self.own_text.get()
+        H, (r, s) = elgamal.sign(text, eve)
+        blocks = elgamal.encrypt(text, receiver.subject_keys())
+        self.attached_sub_cert_text = fake_sub_cert.to_text()
+        set_text(self.cert_box, cert.to_text())
+        set_text(self.encrypted, elgamal.blocks_to_text(blocks))
+        self.hash.set(elgamal.hash_hex(H))
+        self.r.set(str(r))
+        self.s.set(str(s))
+        self.log(f"АТАКА (поддельный дочерний УЦ): поддельный «Корневой УЦ» → поддельный «{issuer}» → «{owner}» "
+                 "+ свой текст с подписью своим ключом")
+        journal.log("Ева", f"АТАКА: поддельный «Корневой УЦ» подписал поддельный дочерний УЦ «{issuer}», "
+                           f"а тот выписал сертификат на «{owner}» (y_sign = {cut(eve.y_sign)})")
+        journal.log("Ева", f"подписали текст \"{text}\" своим ключом, приложили поддельный сертификат дочернего УЦ")
+
     def on_forward(self):
         if not self.held:
             return
@@ -1124,7 +1395,7 @@ class EveWindow(tk.Toplevel):
             messagebox.showerror("Ева", "r и s должны быть целыми числами.", parent=self)
             return
         packet = elgamal.packet_to_text(get_text(self.encrypted).strip(), self.hash.get().strip(), signature)
-        message = ca.pack_message(get_text(self.cert_box).strip(), packet)
+        message = ca.pack_message(get_text(self.cert_box).strip(), packet, self.attached_sub_cert_text)
         self.held.pop(0)
         to = self.other(side)
         self.deliver(to, "MSG", message)

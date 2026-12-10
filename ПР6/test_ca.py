@@ -14,6 +14,7 @@ import unittest
 import pr5                      # первым: подключает модули ПР5
 import ca
 import elgamal                  # из ПР5
+import gost_rng
 import primes                   # из ПР5
 from ca_net import RequestServer, request
 
@@ -167,6 +168,197 @@ class StructureTests(unittest.TestCase):
         here = os.path.dirname(os.path.abspath(__file__))
         for name in ("elgamal.py", "primes.py", "sha256.py", "net.py", "gui.py"):
             self.assertFalse(os.path.exists(os.path.join(here, name)), name)
+
+
+class HierarchyTests(unittest.TestCase):
+    """Корневой УЦ + 2 дочерних УЦ + 3 клиента (2 в УЦ-1, 1 в УЦ-2) + кросс + Ева."""
+
+    @classmethod
+    def setUpClass(cls):
+        primes.set_seed(707)
+        cls.root = ca.CertificationAuthority("Корневой УЦ", 128, FROM, TO, role="root")
+        cls.sub1 = ca.CertificationAuthority("Дочерний УЦ-1", 128, FROM, TO, role="sub")
+        cls.sub2 = ca.CertificationAuthority("Дочерний УЦ-2", 128, FROM, TO, role="sub")
+        cls.alice_cert, cls.alice = CertificationAuthorityTests.register(cls.sub1, "Алиса")
+        cls.bob_cert, cls.bob = CertificationAuthorityTests.register(cls.sub1, "Боб")
+        cls.carl_cert, cls.carl = CertificationAuthorityTests.register(cls.sub2, "Карл")
+
+    def hierarchy_lookup(self, my_sub, root_ca):
+        def find(their_ca_key):
+            if my_sub.parent_cert is None or my_sub.root_cert is None:
+                return None
+            their_sub = root_ca.find_sub_ca(their_ca_key)
+            if their_sub is None:
+                return None
+            return (my_sub.root_cert, my_sub.parent_cert, their_sub)
+        return find
+
+    def test_two_clients_in_same_sub_ca_exchange_signed_message(self):
+        """Алиса и Боб в Дочернем УЦ-1 проверяют сертификаты и подпись друг друга."""
+        res = ca.check_certificate(self.alice_cert, self.bob_cert, NOW, self.sub1.find_cross)
+        self.assertTrue(res.ok and res.same_ca)
+        text = "Платёж внутри Дочернего УЦ-1"
+        H, sig = elgamal.sign(text, self.alice)
+        blocks = elgamal.encrypt(text, self.bob_cert.subject_keys())
+        self.assertEqual(elgamal.decrypt(blocks, self.bob), text)
+        self.assertTrue(elgamal.verify(text, sig, res.keys))
+        self.assertEqual(elgamal.hash_hex(elgamal.hash_message(text)), elgamal.hash_hex(H))
+
+    def test_root_hierarchy_and_cross_cert_between_sub_cas(self):
+        """До подписания Корнем — отказ; после подписания — цепочка через Корень;
+        после кросс-сертификации между дочерними — прямой кросс-сертификат."""
+        root = ca.CertificationAuthority("Корневой УЦ", 128, FROM, TO, role="root")
+        sub1 = ca.CertificationAuthority("Дочерний УЦ-1", 128, FROM, TO, role="sub")
+        sub2 = ca.CertificationAuthority("Дочерний УЦ-2", 128, FROM, TO, role="sub")
+        alice_cert, alice = CertificationAuthorityTests.register(sub1, "Алиса")
+        carl_cert, carl = CertificationAuthorityTests.register(sub2, "Карл")
+
+        # 1) До подписания Корнем и без кросс-сертификата → отказ
+        before = ca.check_certificate(
+            carl_cert, alice_cert, NOW,
+            find_cross=sub1.find_cross,
+            find_hierarchy=self.hierarchy_lookup(sub1, root),
+        )
+        self.assertFalse(before.ok)
+
+        # 2) Корневой УЦ подписывает оба дочерних УЦ → доверие через Корень
+        c_sub1 = root.certify_sub_ca(sub1.self_signed, FROM, TO)
+        c_sub2 = root.certify_sub_ca(sub2.self_signed, FROM, TO)
+        sub1.install_parent_cert(c_sub1, root.certificate)
+        sub2.install_parent_cert(c_sub2, root.certificate)
+        self.assertEqual(c_sub1.kind, ca.KIND_SUB_CA)
+        self.assertEqual(c_sub2.kind, ca.KIND_SUB_CA)
+        # У дочернего УЦ самоподписанный сертификат заменён на подписанный Корнем
+        self.assertEqual(sub1.certificate.kind, ca.KIND_SUB_CA)
+        self.assertEqual(sub1.certificate.issuer, "Корневой УЦ")
+        self.assertEqual(sub1.issued[0].kind, ca.KIND_SUB_CA)
+        # Регистрация нового клиента после подписания Корнем (ключ УЦ берётся из subject_keys)
+        self.assertTrue(ca.same_key(sub1.certificate.subject_keys(), sub1.public_key()))
+        bob_cert, _ = CertificationAuthorityTests.register(sub1, "Боб")
+        self.assertEqual(ca.verify_certificate(bob_cert, sub1.public_key()), 0)
+
+        log = []
+        via_root = ca.check_certificate(
+            carl_cert, alice_cert, NOW,
+            find_cross=sub1.find_cross,
+            log=log,
+            find_hierarchy=self.hierarchy_lookup(sub1, root),
+            my_root_cert=root.certificate,
+        )
+        self.assertTrue(via_root.ok)
+        self.assertIsNotNone(via_root.chain)
+        self.assertIn("Корневой УЦ", via_root.summary())
+        self.assertEqual(via_root.keys.y_sign, carl.y_sign)
+        self.assertIn("Цепочка доверия подтверждена", "\n".join(log))
+
+        # 3) Обмен подписанным сообщением между Алисой (УЦ-1) и Карлом (УЦ-2)
+        text = "Документ между дочерними УЦ"
+        _, sig = elgamal.sign(text, carl)
+        blocks = elgamal.encrypt(text, alice_cert.subject_keys())
+        self.assertEqual(elgamal.decrypt(blocks, alice), text)
+        self.assertTrue(elgamal.verify(text, sig, via_root.keys))
+
+        # 4) Кросс-сертификация между дочерними УЦ → прямой короткий путь
+        sub1.cross_certify(sub2.certificate, FROM, TO)
+        sub2.cross_certify(sub1.certificate, FROM, TO)
+        via_cross = ca.check_certificate(
+            carl_cert, alice_cert, NOW,
+            find_cross=sub1.find_cross,
+            find_hierarchy=self.hierarchy_lookup(sub1, root),
+            my_root_cert=root.certificate,
+        )
+        self.assertTrue(via_cross.ok)
+        self.assertIsNotNone(via_cross.cross)
+        self.assertIn("кросс-сертификат", via_cross.summary())
+
+    def test_fake_sub_ca_attack_rejected(self):
+        """Ева создаёт поддельный Корневой УЦ и поддельный Дочерний УЦ-2 — получатель ловит подделку."""
+        root = ca.CertificationAuthority("Корневой УЦ", 128, FROM, TO, role="root")
+        sub1 = ca.CertificationAuthority("Дочерний УЦ-1", 128, FROM, TO, role="sub")
+        sub1.install_parent_cert(root.certify_sub_ca(sub1.certificate, FROM, TO), root.certificate)
+        alice_cert, _ = CertificationAuthorityTests.register(sub1, "Алиса")
+
+        # Поддельная иерархия Евы с теми же именами
+        eve_root = ca.CertificationAuthority("Корневой УЦ", 128, FROM, TO, role="root")
+        eve_sub = ca.CertificationAuthority("Дочерний УЦ-2", 128, FROM, TO, role="sub")
+        fake_sub_cert = eve_root.certify_sub_ca(eve_sub.certificate, FROM, TO)
+        fake_carl_cert, _ = CertificationAuthorityTests.register(eve_sub, "Карл")
+
+        # Упаковка сообщения с приложенным поддельным сертификатом дочернего УЦ
+        packed = ca.pack_message(fake_carl_cert.to_text(), "PACKET", fake_sub_cert.to_text())
+        u_cert, _, u_pkt, u_sub, _ = ca.unpack_message_full(packed)
+        self.assertEqual(u_pkt, "PACKET")
+        self.assertIsNotNone(u_sub)
+        self.assertEqual(u_sub.kind, ca.KIND_SUB_CA)
+
+        res = ca.check_certificate(
+            u_cert, alice_cert, NOW,
+            find_cross=sub1.find_cross,
+            find_hierarchy=self.hierarchy_lookup(sub1, root),
+            my_root_cert=root.certificate,
+            attached_sub_cert=u_sub,
+        )
+        self.assertFalse(res.ok)
+        self.assertIn("поддельный дочерний УЦ", res.reason)
+
+    def test_expired_sub_ca_cert_rejected(self):
+        """Если срок сертификата дочернего УЦ истёк — цепочка через Корень отклоняется."""
+        root = ca.CertificationAuthority("Корневой УЦ", 128, FROM, TO, role="root")
+        sub1 = ca.CertificationAuthority("Дочерний УЦ-1", 128, FROM, TO, role="sub")
+        sub2 = ca.CertificationAuthority("Дочерний УЦ-2", 128, FROM, TO, role="sub")
+        sub1.install_parent_cert(root.certify_sub_ca(sub1.certificate, FROM, TO), root.certificate)
+        expired_sub2 = root.certify_sub_ca(sub2.certificate, "2020-01-01 00:00:00", "2021-01-01 00:00:00")
+        sub2.install_parent_cert(expired_sub2, root.certificate)
+        alice_cert, _ = CertificationAuthorityTests.register(sub1, "Алиса")
+        carl_cert, _ = CertificationAuthorityTests.register(sub2, "Карл")
+
+        res = ca.check_certificate(
+            carl_cert, alice_cert, NOW,
+            find_cross=sub1.find_cross,
+            find_hierarchy=self.hierarchy_lookup(sub1, root),
+            my_root_cert=root.certificate,
+        )
+        self.assertFalse(res.ok)
+        self.assertIn("срок действия", res.reason)
+
+
+class GostRngTests(unittest.TestCase):
+    """Второй способ генерации: системный ГСЧ на ГОСТ Р 34.11-94 (из gost-prak6)."""
+
+    def test_gost3411_94_rfc5831_vectors(self):
+        vectors = {
+            b"": "ce85b99cc46752fffee35cab9a7b0278abb4c2d2055cff685af4912c49490f8d",
+            b"This is message, length=32 bytes": "b1c466d37519b82e8319819ff32595e047a28cb6f83eff1c6916a815a637fffa",
+            b"a": "d42c539e367c66e9c88a801f6649349c21871b4344c6a573f849fdce62f314dd",
+            b"Suppose the original message has length = 50 bytes": "471aba57a60a770d3a76130635c1fbea4ef14de51f78b4ae57dd893b62f55208",
+            b"U" * 128: "53a3a3ed25180cef0c1d85a074273e551c25660a87062a52d926a9e8fe5733a4",
+        }
+        for msg, expected in vectors.items():
+            self.assertEqual(gost_rng.gost3411_94_pure(msg).hex(), expected)
+            self.assertEqual(gost_rng.gost3411_94_hex(msg), expected)
+
+    def test_system_profile_and_randbelow(self):
+        profile = gost_rng.detect_system_profile()
+        self.assertIn(profile.cpu_bits, (32, 64))
+        lines = profile.summary_lines(256, 255)
+        self.assertTrue(any("ГОСТ Р 34.11-94" in line for line in lines))
+        seen = {gost_rng.randbelow(7) for _ in range(150)}
+        self.assertEqual(seen, set(range(7)))
+
+    def test_ca_and_certificate_generation_with_gost_rng(self):
+        prev = gost_rng.current_mode()
+        try:
+            gost_rng.configure_rng(gost_rng.MODE_GOST, 128)
+            self.assertEqual(gost_rng.current_mode(), gost_rng.MODE_GOST)
+            root = ca.CertificationAuthority("Корневой УЦ (ГОСТ)", 128, FROM, TO)
+            self.assertTrue(primes.is_prime(root.keys.p) and primes.is_prime(root.keys.q))
+            self.assertEqual(ca.verify_certificate(root.certificate, root.public_key()), 0)
+            cert, keys = CertificationAuthorityTests.register(root, "Алиса")
+            self.assertEqual(ca.verify_certificate(cert, root.public_key()), 0)
+            _, sig = elgamal.sign("Тест ГОСТ-ГСЧ", keys)
+            self.assertTrue(elgamal.verify("Тест ГОСТ-ГСЧ", sig, cert.subject_keys()))
+        finally:
+            gost_rng.configure_rng(prev, 256)
 
 
 class NetworkTests(unittest.TestCase):

@@ -21,6 +21,8 @@ from tkinter.scrolledtext import ScrolledText
 
 import ca
 import elgamal                                               # из ПР5
+import journal
+from journal import cut
 import primes                                                # из ПР5
 from ca_net import request
 from gui import GREY, MONO, PrimesWindow, field, get_text, set_text, tamper, text_box   # из ПР5
@@ -194,10 +196,12 @@ class PeerWindow(tk.Toplevel):
         self.tabs.add(partner, text="2. Сертификат собеседника")
         top = ttk.Frame(partner)
         top.pack(fill="x", pady=4)
-        self.partner_verdict = tk.Label(top, text="Сертификат ещё не получен", fg=GREY,
-                                        font=("TkDefaultFont", 11, "bold"), anchor="w")
-        self.partner_verdict.pack(side="left", fill="x", expand=True)
+        # кнопку размещаем первой: иначе длинный вердикт вытесняет её за край окна
         ttk.Button(top, text="Проверить заново", command=self.on_recheck).pack(side="right")
+        self.partner_verdict = tk.Label(top, text="Сертификат ещё не получен", fg=GREY,
+                                        font=("TkDefaultFont", 11, "bold"), anchor="w",
+                                        wraplength=600, justify="left")
+        self.partner_verdict.pack(side="left", fill="x", expand=True)
         pane = ttk.PanedWindow(partner, orient="horizontal")
         pane.pack(fill="both", expand=True)
         left = ttk.LabelFrame(pane, text="Полученный сертификат", padding=4)
@@ -329,6 +333,7 @@ class PeerWindow(tk.Toplevel):
                               foreground="green" if connected else "red")
         self.log(text)
         if connected:
+            journal.log(self.name, "подключились к собеседнику")
             self.send("HELLO", self.name)
 
     def on_log(self, text):
@@ -376,6 +381,8 @@ class PeerWindow(tk.Toplevel):
             self.log(f"Получено от {self.partner_name}: (m) s/k (зашифр. текст + хеш + подпись) "
                      f"и сертификат {cert.describe()}")
             self.tabs.select(self.tab_messages)
+            journal.log(self.partner_name + " -> " + self.name, "MSG, пришло сообщение: шифротекст + H + r, s + сертификат №"
+                + cert.serial + " (" + cert.owner + ", выдал " + cert.issuer + ")")
             self.check_certificate(cert, "msg")
 
     # ------------------------------------------------------- соединение
@@ -442,9 +449,14 @@ class PeerWindow(tk.Toplevel):
                    "1) Запрос INFO: получаем сертификат УЦ с его открытым ключом K_Y"]
             try:
                 ca_cert = ca.Certificate.from_text(ask("INFO", ""))
+                journal.log(name + " -> " + ca_cert.owner, "INFO, получили сертификат УЦ, ключ УЦ y = "
+                    + cut(ca_cert.get(ca.F_CA_Y)))
                 log.append(f"   получен {ca_cert.describe()}, K_Y: y = {ca_cert.get(ca.F_CA_Y)}")
                 log.append("2) Закрытый ключ нельзя присылать открытым текстом — готовим временный ключ:")
                 t, transport = ca.make_transport_key(ca_cert.ca_key(), log)
+                journal.log(name, "t = " + cut(t) + " (секрет), T = g^t mod p = " + cut(transport))
+                journal.log(name + " -> " + ca_cert.owner, "REGISTER, имя = " + name + ", полномочия = " + role
+                            + ", T = " + cut(transport))
                 log.append(f"3) Запрос REGISTER: имя «{name}», полномочия «{role}», T")
                 log.append("   УЦ выполняет (i) I → (k_A, K_A), (ii) формирует C_A(K_A, K_Y),")
                 log.append("   (iii) подписывает его: (C_A, k_Y) —G→ (C_A) s/k_Y, (iv) присылает всё нам")
@@ -453,6 +465,10 @@ class PeerWindow(tk.Toplevel):
                 cert, blocks = ca.parse_registration_reply(reply)
                 log.append(f"   получены сертификат и {len(blocks)} зашифрованных блоков с k_A")
                 keys = ca.accept_registration(cert, blocks, t, name, log)
+                journal.log(name, "получили сертификат №" + cert.serial + ", расшифровали своим t: x_sign = "
+                            + cut(keys.x_sign) + ", x_enc = " + cut(keys.x_enc))
+                journal.log(name, "проверка: g^x_sign = y_sign ok, g^x_enc = y_enc ok, подпись УЦ V = 0")
+                journal.log(name, "регистрация ок")
                 self.events.put(("registered", cert, keys, log, (host, port)))
             except (OSError, ValueError) as e:
                 log.append(f"ОШИБКА: {e}")
@@ -479,12 +495,17 @@ class PeerWindow(tk.Toplevel):
         set_text(self.reg_box, "\n".join(log))
         self.update_cert_status()
         self.log(f"Регистрация не удалась: {error}")
+        journal.log(self.name, "ошибка регистрации: " + error)
         messagebox.showerror("Регистрация", error, parent=self)
 
     def on_send_cert(self):
         if self.my_cert is None:
             messagebox.showwarning("Сертификат", "Сначала зарегистрируйтесь в УЦ.", parent=self)
         elif self.send("CERT", self.my_cert.to_text()):
+            c = self.my_cert
+            journal.log(self.name + " -> " + self.partner_name, "CERT, отправили свой сертификат №" + c.serial
+                + " (выдал " + c.issuer + ", y_sign = " + cut(c.get(ca.F_Y_SIGN)) + ", y_enc = "
+                + cut(c.get(ca.F_Y_ENC)) + ", подпись УЦ r = " + cut(c.signature[1]) + ")")
             self.log(f"Отправлен свой сертификат {self.my_cert.describe()}: (C) s/k_Y → {self.partner_name}")
 
     # ------------------------------------------------------- проверка сертификата
@@ -506,6 +527,9 @@ class PeerWindow(tk.Toplevel):
             self.events.put(("net", "→", address, "TRUST", ca.key_to_text(key)))
             try:
                 kind, text = request(host, port, "TRUST", ca.key_to_text(key))
+                answer = "да, есть кросс-сертификат" if kind == "CROSS" else "нет (" + text + ")"
+                journal.log(self.name + " -> " + my_cert.issuer, "TRUST, доверяешь УЦ с y = " + cut(key.y_sign)
+                    + "? ответ: " + answer)
             except OSError as e:
                 self.events.put(("log", f"Мой УЦ недоступен: {e}"))
                 return None
@@ -519,7 +543,27 @@ class PeerWindow(tk.Toplevel):
 
         threading.Thread(target=work, daemon=True).start()
 
+    def print_check(self, cert, result):
+        # проверка сертификата в консоль
+        journal.log(self.name, "проверяем сертификат " + cert.owner + " (выдал " + cert.issuer + ")")
+        if result.same_ca:
+            journal.log(self.name, "проверили ключом своего УЦ: V = 0 -> тот же УЦ")
+        elif result.cross is not None:
+            journal.log(self.name, "ключом своего УЦ: V = 1 -> другой УЦ (" + cert.issuer + ")")
+            journal.log(self.name, "кросс-сертификат №" + result.cross.serial + " проверили ключом своего УЦ: V = 0")
+            journal.log(self.name, "сертификат " + cert.owner + " проверили ключом " + cert.issuer + ": V = 0")
+            journal.log(self.name, "цепочка: " + self.my_cert.issuer + " -> " + cert.issuer + " -> " + cert.owner)
+        else:
+            journal.log(self.name, "ключом своего УЦ: V = 1")
+        journal.log(self.name, "срок действия: " + ("ok" if result.date_ok else "истек"))
+        if result.ok:
+            journal.log(self.name, "сертификат принят, взяли из него ключ " + cert.owner + ": y_enc = "
+                + cut(result.keys.y_enc))
+        else:
+            journal.log(self.name, "сертификат НЕ принят: " + result.reason)
+
     def on_checked(self, purpose, cert, result, log):
+        self.print_check(cert, result)
         if purpose == "cert":
             if cert is not self.partner_cert:
                 return                  # пока проверяли, пришёл другой сертификат
@@ -585,6 +629,14 @@ class PeerWindow(tk.Toplevel):
         self.sent_s.set(str(signature[1]))
         set_text(self.encrypted_output, encrypted)
         set_text(self.sign_steps, "\n".join(steps))
+        if warning:
+            journal.log(self.name, warning)
+        journal.log(self.name, "подписали \"" + text + "\" своим x_sign: H = " + elgamal.hash_hex(H)[:12]
+                    + "..., r = " + cut(signature[0]) + ", s = " + cut(signature[1]))
+        if sent_text:
+            journal.log(self.name, "а шифруем другой текст: \"" + sent_text + "\"")
+        journal.log(self.name, "зашифровали ключом y_enc получателя (" + self.partner_cert.owner + "), блоков: "
+                    + str(len(blocks)))
         self.packet = ca.pack_message(cert.to_text(),
                                       elgamal.packet_to_text(encrypted, elgamal.hash_hex(H), signature))
         return len(blocks)
@@ -599,6 +651,7 @@ class PeerWindow(tk.Toplevel):
         if self.packet is None:
             messagebox.showwarning("Отправка", "Сначала подпишите и зашифруйте.", parent=self)
         elif self.send("MSG", self.packet):
+            journal.log(self.name + " -> " + self.partner_name, "MSG, отправили шифротекст + H + подпись + свой сертификат")
             self.log("Отправлено: (m) s/k_A (зашифр. текст + хеш + подпись) и свой сертификат (C_A) s/k_Y")
 
     # ------------------------------------------------------- приём
@@ -672,6 +725,13 @@ class PeerWindow(tk.Toplevel):
         else:
             verdict(self.verdict_ca, False, f"Сертификат: {check.reason}")
         verdict(self.verdict_final, accepted, "СООБЩЕНИЕ ПРИНЯТО" if accepted else "СООБЩЕНИЕ ОТКЛОНЕНО")
+        yes = lambda ok: "да" if ok else "нет"
+        journal.log(self.name, "расшифровали своим x_enc: \"" + text + "\"")
+        journal.log(self.name, "проверка подписи ключом " + owner + ": V = " + ("0" if sign_ok else "1"))
+        journal.log(self.name, "хеш " + ("совпал" if hash_ok else "НЕ совпал"))
+        journal.log(self.name, "подписал " + owner + ": " + yes(sign_ok and cert_ok) + ", без искажений: "
+                    + yes(sign_ok and hash_ok) + ", УЦ свой/доверенный: " + yes(cert_ok))
+        journal.log(self.name, "=> сообщение " + ("ПРИНЯТО" if accepted else "ОТКЛОНЕНО"))
         self.log(f"Проверка: подпись {'верна' if sign_ok else 'НЕВЕРНА'}, хеш {'совпал' if hash_ok else 'НЕ совпал'}, "
                  f"сертификат {'принят' if cert_ok else 'НЕ принят'} → "
                  + ("сообщение принято" if accepted else "сообщение ОТКЛОНЕНО"))
@@ -710,6 +770,8 @@ class PeerWindow(tk.Toplevel):
         fake.fields[ca.F_ROLE] = "неограниченные полномочия"
         fake.fields[ca.F_TO] = "2099-12-31 23:59:59"
         if self.send("CERT", fake.to_text()):
+            journal.log(self.name + " -> " + self.partner_name, "АТАКА: поменяли в своем сертификате полномочия и срок "
+                "(до 2099), подпись УЦ оставили старую, отправили")
             self.log("Атака: в свой сертификат вписаны «неограниченные полномочия» до 2099 года, "
                      "подпись УЦ оставлена старая — сертификат отправлен")
 
@@ -728,6 +790,7 @@ class PeerWindow(tk.Toplevel):
             set_text(self.restored_text, new)
             self.recv_hash.set(elgamal.hash_hex(elgamal.hash_message(new)))
             self.log("Атака получателя: текст изменён, хеш пересчитан")
+            journal.log(self.name, "АТАКА: поменяли полученный текст на \"" + new + "\" и пересчитали хеш")
             self.check_signature(new, [f"АТАКА: текст заменён на «{new}»"])
 
     def attack_forge(self):
@@ -744,6 +807,8 @@ class PeerWindow(tk.Toplevel):
             self.recv_r.set(str(r))
             self.recv_s.set(str(s))
             self.log("Атака получателя: подделана подпись собеседника")
+            journal.log(self.name, "АТАКА: написали \"" + new + "\" и подписали случайным x' = " + cut(guess_x)
+                + " (настоящий x_sign собеседника не знаем)")
             self.check_signature(new, [f"АТАКА: «{new}» подписано угаданным x' = {primes.short(guess_x)}"])
 
     def close(self):
@@ -917,6 +982,7 @@ class EveWindow(tk.Toplevel):
             elif event[0] == "fake_ca":
                 self.fake_ca = event[1]
                 self.log("Ева создала свой «УЦ» — для поддельных сертификатов")
+                journal.log("Ева", "сделали свой УЦ для подделки сертификатов")
             else:
                 self.on_message(*event[1:])
         self.after(100, self.poll_events)
@@ -948,12 +1014,16 @@ class EveWindow(tk.Toplevel):
         if kind == "MSG" and self.intercept.get():
             self.held.append((side, text))
             self.log(f"{route}: сообщение перехвачено")
+            journal.log("Ева", "перехватили сообщение " + self.names[side] + " -> " + self.names[to]
+                + " (прочитать не можем, оно зашифровано)")
             if len(self.held) == 1:
                 self.show_held()
             self.update_queue()
             return
         self.deliver(to, kind, text)
         self.log(f"{route}: {kind} пропущено без изменений")
+        if kind != "HELLO":
+            journal.log("Ева", "пропустили " + kind + " " + self.names[side] + " -> " + self.names[to] + " без изменений")
 
     def close(self):
         for link in self.links.values():
@@ -1006,6 +1076,8 @@ class EveWindow(tk.Toplevel):
         set_text(self.encrypted, elgamal.blocks_to_text(blocks))
         self.hash.set(elgamal.hash_hex(elgamal.hash_message(text)))
         self.log(f"Подставлен свой текст «{text}» (зашифрован ключом {receiver.owner}, хеш пересчитан)")
+        journal.log("Ева", "АТАКА: подставили свой текст \"" + text + "\", зашифровали ключом " + receiver.owner
+            + ", хеш пересчитали, подпись оставили старую")
 
     def on_fake_cert(self):
         """Ева выпускает себе сертификат на имя отправителя от «своего» УЦ с тем же названием,
@@ -1038,6 +1110,9 @@ class EveWindow(tk.Toplevel):
         self.s.set(str(s))
         self.log(f"Поддельный сертификат «{owner}» от «{issuer}» (на самом деле УЦ Евы) + свой текст "
                  "с подписью своим ключом")
+        journal.log("Ева", "АТАКА: назвали свой УЦ \"" + issuer + "\" и выписали сертификат на \"" + owner
+            + "\" со своим ключом y_sign = " + cut(eve.y_sign))
+        journal.log("Ева", "подписали свой текст \"" + text + "\" своим ключом, зашифровали ключом " + receiver.owner)
 
     def on_forward(self):
         if not self.held:
@@ -1055,5 +1130,7 @@ class EveWindow(tk.Toplevel):
         self.deliver(to, "MSG", message)
         changed = "ИЗМЕНЁННЫМ" if message != original else "без изменений"
         self.log(f"{self.names[side]} → {self.names[to]}: сообщение переслано {changed}")
+        journal.log("Ева", "переслали сообщение " + self.names[side] + " -> " + self.names[to]
+            + (" с изменениями" if message != original else " без изменений"))
         self.show_held()
         self.update_queue()

@@ -19,6 +19,8 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 import ca
+import journal
+from journal import cut
 import primes                                              # из ПР5
 from ca_net import RequestServer, request
 from client_window import append_text, close_window, net_record, validity
@@ -157,6 +159,10 @@ class CAWindow(tk.Toplevel):
             self.key_vars[key].set(str(value))
         set_text(self.creation, "\n".join(log))
         self.log(f"УЦ «{self.name}» создан, выпущен самоподписанный сертификат №1")
+        k = authority.keys
+        journal.log(self.name, "УЦ создан, p = " + cut(k.p) + ", g = " + cut(k.g) + ", y = " + cut(k.y_sign))
+        journal.log(self.name, "закрытый ключ УЦ x = " + cut(k.x_sign) + " (его никому не отправляем)")
+        journal.log(self.name, "выпустили самоподписанный сертификат №1")
         self.refresh_registry()
 
     def on_request(self, kind, text, address, reply):
@@ -180,6 +186,14 @@ class CAWindow(tk.Toplevel):
             log = []
             cert, blocks = self.ca.register(owner, role, transport, *self.client_validity(), log)
             self.log(f"Запрос на регистрацию от {address}: «{owner}», полномочия «{role}»")
+            keys = cert.subject_keys()
+            journal.log(self.name, "пришел REGISTER от " + owner + ", T = " + cut(transport))
+            journal.log(self.name, "сгенерировали ключи для " + owner + ": y_sign = " + cut(keys.y_sign)
+                + ", y_enc = " + cut(keys.y_enc))
+            journal.log(self.name, "сделали сертификат №" + cert.serial + " для " + owner + " и подписали своим x: r = "
+                + cut(cert.signature[1]) + ", s = " + cut(cert.signature[2]))
+            journal.log(self.name, "отправили " + owner + " сертификат и закрытые ключи (зашифрованы через T, блоков: "
+                + str(len(blocks)) + ")")
             self.log_lines(log)
             self.refresh_registry(select=cert)
             self.tabs.select(self.operations.frame)
@@ -202,6 +216,9 @@ class CAWindow(tk.Toplevel):
             log = []
             cross = self.ca.cross_certify(other, *validity(3650), log)
             self.log(f"УЦ «{other.owner}» ({address}) просит кросс-сертификат")
+            journal.log(self.name, other.owner + " просит кросс-сертификат, проверили его сертификат его же ключом: V = 0")
+            journal.log(self.name, "выпустили кросс-сертификат №" + cross.serial + " для " + other.owner
+                + " (y = " + cut(other.ca_key().y_sign) + "), подписали своим x")
             self.log_lines(log)
             self.refresh_registry(select=cross)
             return "CROSS", cross.to_text()
@@ -276,9 +293,14 @@ class CAWindow(tk.Toplevel):
             cross = self.ca.cross_certify(other, *validity(3650), log)
         except ValueError as e:
             self.log(f"Кросс-сертификация отклонена: {e}")
+            journal.log(self.name, "кросс-сертификация не прошла: " + str(e))
             self.log_lines(log)
             return
         self.log(f"Получен сертификат УЦ «{other.owner}» — выпускаем для него кросс-сертификат")
+        journal.log(self.name, "получили сертификат " + other.owner + " (INFO), проверили его же ключом: V = 0")
+        journal.log(self.name, "выпустили кросс-сертификат №" + cross.serial + " для " + other.owner
+            + " (y = " + cut(other.ca_key().y_sign) + "), подписали своим x")
+        journal.log(self.name + " -> " + other.owner, "CROSS, отправили свой сертификат, просим кросс-сертификат в ответ")
         self.log_lines(log)
         self.refresh_registry(select=cross)
         self.tabs.select(self.operations.frame)
@@ -287,9 +309,11 @@ class CAWindow(tk.Toplevel):
         self.log(f"УЦ «{theirs.issuer}» в ответ выпустил кросс-сертификат на наш ключ: {theirs.describe()}")
         self.log_lines(["   " + line for line in theirs.to_text().splitlines()])
         self.log("Взаимное доверие установлено: клиенты обоих УЦ могут проверять сертификаты друг друга.")
+        journal.log(self.name, theirs.issuer + " тоже выпустил кросс-сертификат на нас, теперь доверяем друг другу")
 
     def on_cross_failed(self, error):
         self.log(f"Кросс-сертификация не удалась: {error}")
+        journal.log(self.name, "кросс-сертификация не удалась: " + error)
         messagebox.showerror("Кросс-сертификация", error, parent=self)
 
     def close(self):

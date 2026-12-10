@@ -164,6 +164,7 @@ def main():
                         f"из множества 0…{SEED_SET_SIZE - 1}")
     root = tk.Tk()
     args = sys.argv[1:]
+    print("========== ПР6 удостоверяющий центр, лог ==========", flush=True)
     modes = {"--one-ca": open_one_ca, "--two-ca": open_two_cas, "--eve": open_with_eve}
     if args[:1] and args[0] in modes:
         root.withdraw()

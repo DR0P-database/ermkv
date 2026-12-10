@@ -29,10 +29,9 @@ import gost_rng
 import journal
 from journal import cut
 import primes                                              # из ПР5
-from ca_net import RequestServer, request
+from ca_net import RequestServer, best_lan_ip, request
 from client_window import append_text, close_window, net_record, validity
 from gui import GREY, field, set_text, text_box          # из ПР5
-from net import my_ip                                    # из ПР5
 
 
 def parse_host_port(text):
@@ -53,7 +52,7 @@ class CAPanel(ttk.Frame):
         self.bits = bits
         self.ca = None
         self.port = None
-        self.ip = my_ip()
+        self.ip = best_lan_ip()
         self.on_title_change = on_title_change
         self.parent_host_port = None
         if parent_address:
@@ -606,7 +605,7 @@ class HierarchyCAWindow(tk.Toplevel):
 
     def __init__(self, master, bits=256, base_port=0):
         super().__init__(master)
-        self.ip = my_ip()
+        self.ip = best_lan_ip()
         self.title("Удостоверяющие центры: Корневой УЦ + 2 дочерних")
         self.protocol("WM_DELETE_WINDOW", self.close)
 

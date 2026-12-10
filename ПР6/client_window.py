@@ -24,9 +24,9 @@ import elgamal                                               # из ПР5
 import journal
 from journal import cut
 import primes                                                # из ПР5
-from ca_net import request
+from ca_net import best_lan_ip, request
 from gui import GREY, MONO, PrimesWindow, field, get_text, set_text, tamper, text_box   # из ПР5
-from net import Connection, my_ip                            # из ПР5
+from net import Connection                                   # из ПР5
 
 GREEN = "#1a7f37"
 RED = "#c62828"
@@ -113,7 +113,7 @@ class PeerWindow(tk.Toplevel):
         self.peers = list(peers)
         self._closing = False
 
-        self.my_ip = my_ip()
+        self.my_ip = best_lan_ip()
         self.listening_port = None
         self.peer_endpoint = None
         self.title(f"{name} ({self.my_ip}) — клиент удостоверяющего центра")

@@ -7,11 +7,102 @@
 переводы строк внутри текста экранируются функциями net.escape / net.unescape.
 """
 
+import re
 import socket
 import socketserver
+import subprocess
+import sys
 import threading
 
-from net import escape, unescape          # из ПР5
+from net import escape, my_ip as _pr5_my_ip, unescape          # из ПР5
+
+
+_VIRTUAL_IFACE = (
+    "lo", "docker", "br-", "veth", "virbr", "tun", "tap", "wg", "utun",
+    "xray", "happ", "sing", "mihomo", "clash", "v2ray", "tailscale",
+    "zt", "vmnet", "vbox", "wsl", "vethernet", "radmin", "hamachi",
+)
+
+
+def _is_virtual_iface(name: str) -> bool:
+    low = name.lower()
+    return any(tag in low for tag in _VIRTUAL_IFACE)
+
+
+def _ip_priority(ip: str, iface: str = "") -> int:
+    """Чем меньше число — тем предпочтительнее IP для подключения по локальной сети."""
+    low = iface.lower()
+    if ip.startswith("127.") or ip.startswith("169.254."):
+        return 100
+    if _is_virtual_iface(low):
+        return 80
+    if low.startswith(("wl", "en", "eth")) or "wi-fi" in low or "wireless" in low or "ethernet" in low:
+        return 0 if ip.startswith(("192.168.", "10.")) else 10
+    if ip.startswith("192.168."):
+        return 20
+    if ip.startswith("10."):
+        return 25
+    return 40
+
+
+def lan_ips() -> list:
+    """Список реальных IPv4-адресов локальной сети (отсеивая VPN, Docker, WSL, loopback)."""
+    found = []
+    if sys.platform.startswith("linux"):
+        try:
+            out = subprocess.check_output(
+                ["ip", "-4", "-o", "addr", "show", "up"], text=True, timeout=2, stderr=subprocess.DEVNULL
+            )
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 4:
+                    iface = parts[1]
+                    ip = parts[3].split("/")[0]
+                    if not ip.startswith(("127.", "169.254.")):
+                        found.append((_ip_priority(ip, iface), ip, iface))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    elif sys.platform == "win32":
+        try:
+            out = subprocess.check_output(
+                ["ipconfig"], text=True, timeout=3, errors="ignore", stderr=subprocess.DEVNULL
+            )
+            iface = ""
+            for line in out.splitlines():
+                if line and not line[0].isspace() and ":" in line:
+                    iface = line.split(":", 1)[0].strip()
+                m = re.search(r"(\d+\.\d+\.\d+\.\d+)", line)
+                if m and ("IPv4" in line or "IP-адрес" in line or "IP Address" in line):
+                    ip = m.group(1)
+                    if not ip.startswith(("127.", "169.254.")):
+                        found.append((_ip_priority(ip, iface), ip, iface))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if not found:
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                ip = info[4][0]
+                if not ip.startswith(("127.", "169.254.")):
+                    found.append((_ip_priority(ip), ip, ""))
+        except OSError:
+            pass
+    found.sort(key=lambda item: item[0])
+    # Если есть хоть один не-виртуальный IP (приоритет < 80), отбрасываем VPN/Docker
+    real = [item for item in found if item[0] < 80]
+    chosen = real or found
+    result = []
+    for _, ip, _ in chosen:
+        if ip not in result:
+            result.append(ip)
+    return result
+
+
+def best_lan_ip() -> str:
+    """Реальный IP этого компьютера в локальной сети (Wi-Fi/Ethernet, минуя VPN и Docker)."""
+    ips = lan_ips()
+    if ips:
+        return ips[0]
+    return _pr5_my_ip()
 
 
 class RequestServer:

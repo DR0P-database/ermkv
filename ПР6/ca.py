@@ -34,6 +34,7 @@ ALGORITHMS = "Эль-Гамаль: I — ключи (p = 2q + 1), G — подп
 
 KIND_CLIENT = "сертификат клиента"
 KIND_ROOT = "сертификат УЦ (самоподписанный)"
+KIND_SUB_CA = "сертификат дочернего УЦ"
 KIND_CROSS = "кросс-сертификат УЦ"
 
 # Поля сертификата — в этом порядке они идут в тексте и подписываются
@@ -56,6 +57,8 @@ F_CA_Y = "Открытый ключ УЦ y"
 CERT_BEGIN = "===== СЕРТИФИКАТ ЭЦП ====="
 SIGN_BEGIN = "----- ПОДПИСЬ УЦ: (C) s/k_Y -----"
 CERT_END = "===== КОНЕЦ СЕРТИФИКАТА ====="
+CHAIN_SEP = "===== СЛЕДУЮЩИЙ СЕРТИФИКАТ ЦЕПОЧКИ ====="
+SUB_CA_BEGIN = "===== СЕРТИФИКАТ ДОЧЕРНЕГО УЦ (приложен к сообщению) ====="
 KEYS_BEGIN = "===== ЗАКРЫТЫЕ КЛЮЧИ КЛИЕНТА (зашифрованы ключом T клиента) ====="
 MESSAGE_BEGIN = "===== ПОДПИСАННОЕ СООБЩЕНИЕ (m) s/k_A ====="
 NO_VALUE = "—"
@@ -183,6 +186,19 @@ def key_from_text(text):
     return Keys(values["p"], None, values["g"], values["y"], None)
 
 
+def pack_certs(certs):
+    """Упаковать несколько сертификатов (цепочку) в один текст."""
+    return ("\n" + CHAIN_SEP + "\n").join(c.to_text() for c in certs)
+
+
+def unpack_certs(text):
+    """Разобрать цепочку сертификатов из текста."""
+    parts = [part.strip() for part in text.split(CHAIN_SEP) if part.strip()]
+    if not parts:
+        raise ValueError("цепочка сертификатов пуста")
+    return [Certificate.from_text(part) for part in parts]
+
+
 # ===========================================================================
 # Алгоритмы G и V для сертификата
 # ===========================================================================
@@ -232,10 +248,13 @@ def is_hex(text):
 # ===========================================================================
 
 class CertificationAuthority:
-    def __init__(self, name, bits, valid_from, valid_to, log=None):
-        """Создание УЦ: (i) выбираем алгоритмы (I, G, V); (ii) I → (k_Y, K_Y)."""
+    def __init__(self, name, bits, valid_from, valid_to, log=None, role="root"):
+        """Создание УЦ: (i) выбираем алгоритмы (I, G, V); (ii) I → (k_Y, K_Y).
+        role: 'root' — корневой/независимый УЦ, 'sub' — дочерний (подчинённый) УЦ."""
         self.name = clean(name)
-        note(log, f"===== Создание удостоверяющего центра «{self.name}» =====")
+        self.role = role
+        title = "дочернего" if role == "sub" else "удостоверяющего"
+        note(log, f"===== Создание {title} центра «{self.name}» =====")
         note(log, f"(i) Алгоритмы УЦ (их же получат все клиенты): {ALGORITHMS}")
         note(log, f"(ii) I → (k_Y, K_Y): генерируем параметры длиной {bits} бит")
         p, q, _ = generate_safe_prime(bits, log)
@@ -253,9 +272,13 @@ class CertificationAuthority:
         self.serial = 0
         self.issued = []            # все выпущенные сертификаты (реестр)
         self.cross = []             # кросс-сертификаты, выпущенные НАМИ для других УЦ
+        self.sub_certs = []         # сертификаты дочерних УЦ (если мы — Корневой УЦ)
+        self.parent_cert = None     # наш сертификат дочернего УЦ, подписанный Корневым УЦ
+        self.root_cert = None       # сертификат Корневого УЦ (якорь доверия)
         note(log, "Самоподписанный сертификат УЦ — его получает каждый, кто обращается к УЦ:")
         self.certificate = self.issue(KIND_ROOT, self.name, "выпуск и подпись сертификатов",
                                       self.public_key(), valid_from, valid_to, log)
+        self.self_signed = self.certificate     # исходный самоподписанный (до подписания Корнем)
 
     def public_key(self):
         """K_Y = (p, g, y)."""
@@ -307,20 +330,30 @@ class CertificationAuthority:
     def cross_certify(self, other, valid_from, valid_to, log=None):
         """Выпустить кросс-сертификат для другого УЦ: «я, УЦ-1, ручаюсь за ключ УЦ-2»."""
         note(log, f"===== Кросс-сертификация: «{self.name}» удостоверяет УЦ «{other.owner}» =====")
-        if other.kind != KIND_ROOT:
+        if other.kind not in (KIND_ROOT, KIND_SUB_CA):
             raise ValueError("прислан не сертификат УЦ")
-        note(log, "1) Проверяем самоподписанный сертификат другого УЦ его же ключом")
-        note(log, "   (так он доказывает, что владеет закрытым ключом к своему K_Y):")
-        if verify_certificate(other, other.ca_key(), log, label=f"K_Y «{other.owner}»") != 0:
-            raise ValueError("самоподписанный сертификат другого УЦ не прошёл проверку")
+        if other.kind == KIND_ROOT:
+            note(log, "1) Проверяем самоподписанный сертификат другого УЦ его же ключом")
+            note(log, "   (так он доказывает, что владеет закрытым ключом к своему K_Y):")
+            if verify_certificate(other, other.ca_key(), log, label=f"K_Y «{other.owner}»") != 0:
+                raise ValueError("самоподписанный сертификат другого УЦ не прошёл проверку")
+            target_key = other.ca_key()
+        else:
+            note(log, f"1) Прислан сертификат дочернего УЦ (выдал «{other.issuer}») — проверяем подпись издателя:")
+            issuer_key = self.root_cert.ca_key() if (
+                self.root_cert is not None and same_key(self.root_cert.ca_key(), other.ca_key())
+            ) else other.ca_key()
+            if verify_certificate(other, issuer_key, log, label=f"K_Root «{other.issuer}»") != 0:
+                raise ValueError("сертификат дочернего УЦ не прошёл проверку подписи издателя")
+            target_key = other.subject_keys()
         for cert in self.cross:
-            if same_key(cert.subject_keys(), other.ca_key()):
+            if same_key(cert.subject_keys(), target_key):
                 note(log, f"Кросс-сертификат для этого ключа уже выпущен: {cert.describe()}")
                 return cert
         note(log, "2) Выпускаем кросс-сертификат: в нём открытый ключ другого УЦ,")
         note(log, f"   подпись — наш закрытый ключ k_Y «{self.name}»:")
         cert = self.issue(KIND_CROSS, other.owner, "выдача сертификатов клиентам (доверенный УЦ)",
-                          other.ca_key(), valid_from, valid_to, log)
+                          target_key, valid_from, valid_to, log)
         self.cross.append(cert)
         return cert
 
@@ -330,6 +363,60 @@ class CertificationAuthority:
             if same_key(cert.subject_keys(), ca_key):
                 return cert
         return None
+
+    # -------------------------------------------------------- иерархия (Корневой → Дочерний УЦ)
+
+    def certify_sub_ca(self, other, valid_from, valid_to, log=None):
+        """Корневой УЦ подписывает открытый ключ дочернего УЦ (выпускает KIND_SUB_CA)."""
+        note(log, f"===== Сертификация дочернего УЦ «{other.owner}» Корневым УЦ «{self.name}» =====")
+        if other.kind != KIND_ROOT:
+            raise ValueError("для сертификации дочернего УЦ нужен его самоподписанный сертификат")
+        note(log, "1) Проверяем самоподписанный сертификат дочернего УЦ его же ключом")
+        note(log, "   (доказательство владения закрытым ключом дочернего УЦ):")
+        if verify_certificate(other, other.ca_key(), log, label=f"K_Sub «{other.owner}»") != 0:
+            raise ValueError("самоподписанный сертификат дочернего УЦ не прошёл проверку")
+        for cert in self.sub_certs:
+            if same_key(cert.subject_keys(), other.ca_key()):
+                note(log, f"Сертификат для этого дочернего УЦ уже выпущен: {cert.describe()}")
+                return cert
+        note(log, "2) Выпускаем сертификат дочернего УЦ (подписан закрытым ключом Корневого УЦ):")
+        cert = self.issue(KIND_SUB_CA, other.owner, "дочерний УЦ: выпуск сертификатов клиентам",
+                          other.ca_key(), valid_from, valid_to, log)
+        self.sub_certs.append(cert)
+        return cert
+
+    def find_sub_ca(self, ca_key):
+        """Найти выданный Корневым УЦ сертификат дочернего УЦ по его открытому ключу."""
+        for cert in self.sub_certs:
+            if same_key(cert.subject_keys(), ca_key):
+                return cert
+        return None
+
+    def install_parent_cert(self, sub_cert, root_cert, log=None):
+        """Дочерний УЦ проверяет и сохраняет свой сертификат от Корневого УЦ + якорь Корня."""
+        note(log, f"===== Установка сертификата дочернего УЦ от «{root_cert.owner}» =====")
+        if root_cert.kind != KIND_ROOT:
+            raise ValueError("получен не корневой сертификат")
+        if sub_cert.kind != KIND_SUB_CA:
+            raise ValueError("получен не сертификат дочернего УЦ")
+        if not same_key(sub_cert.subject_keys(), self.public_key()):
+            raise ValueError("сертификат дочернего УЦ выдан на чужой открытый ключ")
+        note(log, "1) Проверяем самоподписанный сертификат Корневого УЦ:")
+        if verify_certificate(root_cert, root_cert.ca_key(), log, label="K_Root") != 0:
+            raise ValueError("самоподписанный сертификат Корневого УЦ не прошёл проверку")
+        note(log, "2) Проверяем свой сертификат дочернего УЦ ключом Корневого УЦ:")
+        if verify_certificate(sub_cert, root_cert.ca_key(), log, label="K_Root") != 0:
+            raise ValueError("подпись Корневого УЦ под сертификатом дочернего УЦ неверна")
+        self.parent_cert = sub_cert
+        self.root_cert = root_cert
+        self.certificate = sub_cert
+        if self.issued and self.issued[0].kind in (KIND_ROOT, KIND_SUB_CA) and self.issued[0].owner == self.name:
+            self.issued[0] = sub_cert
+        else:
+            self.issued.insert(0, sub_cert)
+        note(log, f"✔ Дочерний УЦ «{self.name}» встроен в иерархию «{root_cert.owner}» ({sub_cert.describe()}).")
+        note(log, "  Временный самоподписанный сертификат заменён на сертификат дочернего УЦ от Корневого УЦ.")
+        return sub_cert
 
 
 # ===========================================================================
@@ -429,6 +516,7 @@ class CheckResult:
         self.ok = False             # сертификат принят
         self.same_ca = False        # V((C_A) s/k_Y, K_Y1) = 0
         self.cross = None           # кросс-сертификат, через который построена цепочка
+        self.chain = None           # (root_cert, my_sub_cert, their_sub_cert) при иерархии через Корень
         self.date_ok = False
         self.keys = None            # K владельца из сертификата
         self.reason = ""
@@ -436,18 +524,23 @@ class CheckResult:
     def summary(self):
         if self.ok and self.same_ca:
             return "тот же УЦ"
-        if self.ok:
+        if self.ok and self.cross is not None:
             return f"доверенный УЦ «{self.cross.owner}» (кросс-сертификат)"
+        if self.ok and self.chain is not None:
+            return f"доверенный дочерний УЦ «{self.chain[2].owner}» (цепочка через «{self.chain[0].owner}»)"
         return self.reason
 
 
-def check_certificate(cert, my_cert, now, find_cross=None, log=None):
+def check_certificate(cert, my_cert, now, find_cross=None, log=None,
+                      find_hierarchy=None, my_root_cert=None, attached_sub_cert=None):
     """Клиент B проверяет сертификат C_A, полученный от клиента A.
 
-    my_cert    — свой сертификат B: из него берётся K_Y1 (ключ своего УЦ);
-    now        — текущее время строкой «ГГГГ-ММ-ДД чч:мм:сс»;
-    find_cross — функция «спросить свой УЦ, есть ли кросс-сертификат на этот ключ УЦ»
-                 (возвращает Certificate или None).
+    my_cert           — свой сертификат B: из него берётся K_Y1 (ключ своего УЦ);
+    now               — текущее время строкой «ГГГГ-ММ-ДД чч:мм:сс»;
+    find_cross        — спросить свой УЦ, есть ли кросс-сертификат на ключ чужого УЦ;
+    find_hierarchy    — спросить свой УЦ цепочку через Корневой УЦ: (C_Root, C_MySub, C_TheirSub);
+    my_root_cert      — известный клиенту сертификат Корневого УЦ (якорь доверия);
+    attached_sub_cert — приложенный сертификат дочернего УЦ (например, при атаке Евы).
     """
     result = CheckResult()
     note(log, f"===== Проверка сертификата {cert.describe()} =====")
@@ -487,7 +580,8 @@ def check_certificate(cert, my_cert, now, find_cross=None, log=None):
         v_self = verify_certificate(cert, their_ca, log, label="K_Y из сертификата")
         note(log, "   Это ничего не доказывает: подделыватель сам впишет свой ключ УЦ."
                   if v_self == 0 else "   Сертификат не сходится даже с ключом, вписанным в него.")
-        chain_ok = check_chain(cert, my_cert, their_ca, v_self, find_cross, result, log)
+        chain_ok = check_chain(cert, my_cert, their_ca, now, find_cross, find_hierarchy,
+                               my_root_cert, attached_sub_cert, result, log)
     note(log, "")
     note(log, f"Шаг 2. Срок действия: {cert.get(F_FROM)} … {cert.get(F_TO)}, сейчас {now}")
     result.date_ok = cert.get(F_FROM) <= now <= cert.get(F_TO)
@@ -510,56 +604,141 @@ def check_certificate(cert, my_cert, now, find_cross=None, log=None):
     return result
 
 
-def check_chain(cert, my_cert, their_ca, v_self, find_cross, result, log):
-    """Отправитель из другого УЦ: ищем у своего УЦ кросс-сертификат на ключ чужого УЦ."""
+def check_hierarchy_chain(cert, my_cert, their_ca, now, chain, my_root_cert, result, log):
+    """Проверить иерархическую цепочку доверия: Корневой УЦ → Дочерний УЦ-2 → отправитель."""
+    root_cert, my_sub, their_sub = chain
     note(log, "")
-    note(log, f"Шаг 1а. Доверяет ли мой УЦ «{my_cert.issuer}» УЦ «{cert.issuer}»?")
-    note(log, f"   Запрашиваем у своего УЦ кросс-сертификат на ключ K_Y2 = {short(their_ca.y_sign)}")
-    cross = find_cross(their_ca) if find_cross is not None else None
-    if cross is None and cert.issuer == my_cert.issuer:
-        result.reason = (f"сертификат выдан от имени моего УЦ «{cert.issuer}», но подписан ЧУЖИМ "
-                         f"ключом — поддельный УЦ")
-        note(log, "   Кросс-сертификата нет → " + result.reason)
-        return False
-    if cross is None:
-        result.reason = (f"отправитель зарегистрирован в другом УЦ «{cert.issuer}», "
-                         f"которому мой УЦ не доверяет (нет кросс-сертификата)")
-        note(log, "   Кросс-сертификата нет → " + result.reason)
-        return False
-    note(log, f"   Получен кросс-сертификат {cross.describe()}:")
-    for line in cross.to_text().splitlines()[1:-1]:
-        note(log, "      " + line)
-    note(log, "Шаг 1б. Кросс-сертификат подписан МОИМ УЦ? ((C_Y2) s/k_Y1, K_Y1) —V→ ?")
-    if verify_certificate(cross, my_cert.ca_key(), log, label="K_Y1") != 0 or cross.kind != KIND_CROSS:
-        result.reason = "кросс-сертификат не подписан моим УЦ"
+    note(log, f"Шаг 1г. Проверка цепочки через Корневой УЦ «{root_cert.owner}»:")
+    root_key = root_cert.ca_key()
+    if my_root_cert is not None and not same_key(root_key, my_root_cert.ca_key()):
+        result.reason = "ключ Корневого УЦ в цепочке не совпадает с доверенным Корневым УЦ"
         note(log, "   ✘ " + result.reason)
         return False
-    if not same_key(cross.subject_keys(), their_ca):
-        result.reason = "кросс-сертификат выдан на другой ключ УЦ"
+    if root_cert.kind != KIND_ROOT or verify_certificate(root_cert, root_key, log, label="K_Root") != 0:
+        result.reason = "самоподписанный сертификат Корневого УЦ не прошёл проверку"
         note(log, "   ✘ " + result.reason)
         return False
-    note(log, "   Ключ K_Y2 из кросс-сертификата = ключ УЦ в сертификате отправителя ✔")
-    note(log, "Шаг 1в. ((C_A) s/k_Y2, K_Y2) —V→ ? — ключом, за который поручился мой УЦ:")
-    if verify_certificate(cert, cross.subject_keys(), log, label="K_Y2") != 0:
-        result.reason = "сертификат отправителя не подписан доверенным УЦ"
+    note(log, f"   Проверяем, что МОЙ УЦ «{my_cert.issuer}» подписан этим же Корневым УЦ:")
+    if my_sub.kind != KIND_SUB_CA or not same_key(my_sub.subject_keys(), my_cert.ca_key()):
+        result.reason = "сертификат моего дочернего УЦ в цепочке не соответствует моему УЦ"
         note(log, "   ✘ " + result.reason)
         return False
-    note(log, f"   Цепочка доверия: мой УЦ «{my_cert.issuer}» → УЦ «{cert.issuer}» → «{cert.owner}» ✔")
-    result.cross = cross
+    if verify_certificate(my_sub, root_key, log, label="K_Root") != 0:
+        result.reason = "сертификат моего дочернего УЦ не подписан Корневым УЦ"
+        note(log, "   ✘ " + result.reason)
+        return False
+    if not (my_sub.get(F_FROM) <= now <= my_sub.get(F_TO)):
+        result.reason = "срок действия сертификата моего дочернего УЦ истёк"
+        note(log, "   ✘ " + result.reason)
+        return False
+    note(log, f"   Проверяем сертификат чужого дочернего УЦ «{their_sub.owner}» ключом Корневого УЦ:")
+    if their_sub.kind != KIND_SUB_CA or not same_key(their_sub.subject_keys(), their_ca):
+        result.reason = "сертификат дочернего УЦ в цепочке выдан на другой ключ"
+        note(log, "   ✘ " + result.reason)
+        return False
+    if verify_certificate(their_sub, root_key, log, label="K_Root") != 0:
+        result.reason = f"сертификат дочернего УЦ «{their_sub.owner}» не подписан Корневым УЦ «{root_cert.owner}»"
+        note(log, "   ✘ " + result.reason)
+        return False
+    if not (their_sub.get(F_FROM) <= now <= their_sub.get(F_TO)):
+        result.reason = f"срок действия сертификата дочернего УЦ «{their_sub.owner}» истёк"
+        note(log, "   ✘ " + result.reason)
+        return False
+    note(log, f"   Проверяем сертификат «{cert.owner}» ключом подтверждённого дочернего УЦ «{their_sub.owner}»:")
+    if verify_certificate(cert, their_sub.subject_keys(), log, label=f"K_Sub «{their_sub.owner}»") != 0:
+        result.reason = "сертификат отправителя не подписан подтверждённым дочерним УЦ"
+        note(log, "   ✘ " + result.reason)
+        return False
+    note(log, f"   ✔ Цепочка доверия подтверждена: Корневой УЦ «{root_cert.owner}» → "
+              f"«{their_sub.owner}» → «{cert.owner}»")
+    result.chain = (root_cert, my_sub, their_sub)
     return True
 
 
+def check_chain(cert, my_cert, their_ca, now, find_cross, find_hierarchy,
+                my_root_cert, attached_sub_cert, result, log):
+    """Отправитель из другого УЦ: проверяем кросс-сертификат, затем цепочку через Корневой УЦ."""
+    note(log, "")
+    note(log, f"Шаг 1а. Доверяет ли мой УЦ «{my_cert.issuer}» УЦ «{cert.issuer}»?")
+    note(log, f"   Запрашиваем у своего УЦ доверие для ключа K_Y2 = {short(their_ca.y_sign)}")
+    cross = find_cross(their_ca) if find_cross is not None else None
+    if cross is not None:
+        note(log, f"   Получен кросс-сертификат {cross.describe()}:")
+        for line in cross.to_text().splitlines()[1:-1]:
+            note(log, "      " + line)
+        note(log, "Шаг 1б. Кросс-сертификат подписан МОИМ УЦ? ((C_Y2) s/k_Y1, K_Y1) —V→ ?")
+        if verify_certificate(cross, my_cert.ca_key(), log, label="K_Y1") != 0 or cross.kind != KIND_CROSS:
+            result.reason = "кросс-сертификат не подписан моим УЦ"
+            note(log, "   ✘ " + result.reason)
+            return False
+        if not same_key(cross.subject_keys(), their_ca):
+            result.reason = "кросс-сертификат выдан на другой ключ УЦ"
+            note(log, "   ✘ " + result.reason)
+            return False
+        note(log, "   Ключ K_Y2 из кросс-сертификата = ключ УЦ в сертификате отправителя ✔")
+        note(log, "Шаг 1в. ((C_A) s/k_Y2, K_Y2) —V→ ? — ключом, за который поручился мой УЦ:")
+        if verify_certificate(cert, cross.subject_keys(), log, label="K_Y2") != 0:
+            result.reason = "сертификат отправителя не подписан доверенным УЦ"
+            note(log, "   ✘ " + result.reason)
+            return False
+        note(log, f"   Цепочка доверия (кросс-сертификация): мой УЦ «{my_cert.issuer}» → "
+                  f"УЦ «{cert.issuer}» → «{cert.owner}» ✔")
+        result.cross = cross
+        return True
+
+    note(log, "   Прямого кросс-сертификата нет — проверяем общую иерархию (Корневой УЦ)…")
+    chain = find_hierarchy(their_ca) if find_hierarchy is not None else None
+    if chain is not None:
+        return check_hierarchy_chain(cert, my_cert, their_ca, now, chain, my_root_cert, result, log)
+
+    if attached_sub_cert is not None and my_root_cert is not None:
+        note(log, "")
+        note(log, "К сообщению приложен сертификат дочернего УЦ — проверяем его ключом НАСТОЯЩЕГО Корневого УЦ:")
+        verify_certificate(attached_sub_cert, my_root_cert.ca_key(), log,
+                           label=f"K_Root «{my_root_cert.owner}»")
+        result.reason = (f"поддельный дочерний УЦ «{cert.issuer}» — приложенный сертификат "
+                         f"дочернего УЦ НЕ подписан настоящим Корневым УЦ «{my_root_cert.owner}»")
+        note(log, "   ✘ " + result.reason)
+        return False
+    if cert.issuer == my_cert.issuer:
+        result.reason = (f"сертификат выдан от имени моего УЦ «{cert.issuer}», но подписан ЧУЖИМ "
+                         f"ключом — поддельный УЦ")
+        note(log, "   Ни кросс-сертификата, ни подписи Корня → " + result.reason)
+        return False
+    if my_root_cert is not None:
+        result.reason = (f"дочерний УЦ «{cert.issuer}» не сертифицирован Корневым УЦ "
+                         f"«{my_root_cert.owner}» и нет кросс-сертификата (поддельный или чужой дочерний УЦ)")
+        note(log, "   ✘ " + result.reason)
+        return False
+    result.reason = (f"отправитель зарегистрирован в другом УЦ «{cert.issuer}», "
+                     f"которому мой УЦ не доверяет (нет кросс-сертификата)")
+    note(log, "   Кросс-сертификата нет → " + result.reason)
+    return False
+
+
 # ===========================================================================
-# Сообщение = сертификат отправителя + подписанный пакет
+# Сообщение = сертификат отправителя [+ сертификат дочернего УЦ] + подписанный пакет
 # ===========================================================================
 
-def pack_message(cert_text, packet):
+def pack_message(cert_text, packet, sub_cert_text=None):
     """(m) s/k_A → B  и  (C_A) s/k_Y → B — одним сообщением."""
-    return cert_text + "\n" + MESSAGE_BEGIN + "\n" + packet
+    parts = [cert_text]
+    if sub_cert_text:
+        parts.append(SUB_CA_BEGIN + "\n" + sub_cert_text)
+    parts.append(MESSAGE_BEGIN + "\n" + packet)
+    return "\n".join(parts)
+
+
+def unpack_message_full(text):
+    """Разобрать сообщение: (cert, cert_text, packet, sub_cert, sub_cert_text)."""
+    head, found, packet = text.partition("\n" + MESSAGE_BEGIN + "\n")
+    if not found:
+        raise ValueError("пакет повреждён: нет сертификата отправителя")
+    cert_text, has_sub, sub_text = head.partition("\n" + SUB_CA_BEGIN + "\n")
+    sub_cert = Certificate.from_text(sub_text) if has_sub and sub_text.strip() else None
+    return Certificate.from_text(cert_text), cert_text, packet, sub_cert, (sub_text if has_sub else None)
 
 
 def unpack_message(text):
-    cert_text, found, packet = text.partition("\n" + MESSAGE_BEGIN + "\n")
-    if not found:
-        raise ValueError("пакет повреждён: нет сертификата отправителя")
-    return Certificate.from_text(cert_text), cert_text, packet
+    cert, cert_text, packet, _, _ = unpack_message_full(text)
+    return cert, cert_text, packet

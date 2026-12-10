@@ -18,7 +18,11 @@ import importlib.util
 import os
 import sys
 
-PR5_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ПР5"))
+_MEIPASS = getattr(sys, "_MEIPASS", None)
+if _MEIPASS is not None:
+    PR5_DIR = os.path.join(_MEIPASS, "ПР5")
+else:
+    PR5_DIR = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "ПР5"))
 
 if not os.path.isfile(os.path.join(PR5_DIR, "elgamal.py")):
     raise ImportError(f"не найдена папка ПР5 с elgamal.py: {PR5_DIR}")

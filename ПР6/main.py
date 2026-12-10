@@ -24,6 +24,7 @@ from tkinter import ttk
 import pr5                                       # подключает модули ПР5 (Эль-Гамаль и др.) — первым!
 import gost_rng
 import primes                                    # из ПР5
+from ca_net import best_lan_ip
 from ca_window import CAWindow, HierarchyCAWindow
 from client_window import EveWindow, PeerWindow
 
@@ -207,7 +208,7 @@ def show_launcher(root, initial_rng):
     grid.pack(fill="x", pady=(6, 0))
     grid.columnconfigure(1, weight=1)
     base_port = tk.StringVar(value="6000")
-    server_ip = tk.StringVar(value="192.168.0.10")
+    server_ip = tk.StringVar(value=best_lan_ip())
     client_name = tk.StringVar(value="Алиса")
     client_port = tk.StringVar(value="5001")
     rows = [
